@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import decimal
 import datetime as dt
@@ -24,6 +25,14 @@ from typing import Any, Iterable, Sequence
 
 import task8c_profiles
 import task8c_artifacts
+
+
+_DIRECT_RING_ARTIFACTS = (
+    "ipc-layout.json", "direct-ring-config.json", "direct-stop-proof.json",
+    "direct-ring-prepare.json", "direct-ring-prepare-error.json",
+    "raw-ring.intent.json", "raw-ring.objects.json",
+    "compute-ring.intent.json", "compute-ring.objects.json", "direct-ring-cleanup.json",
+)
 
 
 class StageError(RuntimeError):
@@ -123,6 +132,13 @@ def expected_sender_process_count(station_count: int) -> int:
     return 1 if station_count == 1 else 2
 
 
+def _validate_unpack_payload_storage(mode: str, stage: str, consumer: str) -> None:
+    if mode not in ("window-copy", "direct-compute-ring"):
+        raise ValueError("invalid unpack_payload_storage")
+    if mode == "direct-compute-ring" and (stage != "unpack" or consumer != "dbnull"):
+        raise ValueError("direct-compute-ring requires unpack stage with dbnull")
+
+
 @dataclasses.dataclass(frozen=True)
 class RateRequest:
     aggregate_gbps: float
@@ -130,6 +146,7 @@ class RateRequest:
     batch_packets: int = 16
     compute_consumer: str = "dbdisk"
     pipeline_stage: str = "full"
+    unpack_payload_storage: str = "window-copy"
     missing_wait_ms: float = 200.0
     station_skew_reserve_ms: float = 200.0
     worker_cpu_list: str | None = None
@@ -183,6 +200,9 @@ class RateRequest:
             raise ValueError("receiver queue parameters are invalid")
         if self.compute_consumer not in ("dbdisk", "dbnull"):
             raise ValueError("compute_consumer must be dbdisk or dbnull")
+        _validate_unpack_payload_storage(
+            self.unpack_payload_storage, self.pipeline_stage, self.compute_consumer
+        )
         topology = pipeline_topology(self.pipeline_stage)
         if type(self.unpack_timing_diagnostics) is not bool or (
             self.unpack_timing_diagnostics and not topology.uses_unpack_worker
@@ -379,6 +399,7 @@ class RatePlan:
     ring_plan: dict[str, Any]
     artifact_files: dict[str, bytes]
     pipeline_stage: str = "full"
+    unpack_payload_storage: str = "window-copy"
     gpu_pipeline_budget: dict[str, Any] = dataclasses.field(default_factory=dict)
     reorder_horizon_groups: int = 0
     worker_cpu_list: str | None = None
@@ -508,6 +529,7 @@ class RatePlan:
         compute_consumer: str = "dbdisk",
         pipeline_stage: str = "full",
         worker_cpu_list: str | None = None,
+        unpack_payload_storage: str = "window-copy",
     ) -> "RatePlan":
         root = pathlib.Path(artifact_directory)
         base_required = (
@@ -602,6 +624,9 @@ class RatePlan:
             raise ValueError("rate, duration and batch size must be positive")
         if compute_consumer not in ("dbdisk", "dbnull"):
             raise ValueError("compute_consumer must be dbdisk or dbnull")
+        _validate_unpack_payload_storage(unpack_payload_storage, pipeline_stage, compute_consumer)
+        if unpack_payload_storage == "direct-compute-ring" and int(compute["blocks"]) != 48:
+            raise ValueError("direct-compute-ring requires 48 compute ring blocks")
         pipeline_topology(pipeline_stage)
         if pipeline_stage in ("receive", "unpack") and compute_consumer != "dbnull":
             raise ValueError(f"{pipeline_stage} pipeline_stage requires dbnull")
@@ -627,6 +652,7 @@ class RatePlan:
             ring_plan=rings,
             artifact_files=files,
             pipeline_stage=pipeline_stage,
+            unpack_payload_storage=unpack_payload_storage,
             gpu_pipeline_budget=(
                 report.get("gpu_pipeline_budget", {})
                 if isinstance(report.get("gpu_pipeline_budget", {}), dict)
@@ -958,6 +984,8 @@ def compile_rate_plan(
         if request.pipeline_stage in ("receive", "unpack"):
             observation["processing"]["modules"] = []
         observation["processing"]["run_once"] = True
+        if request.unpack_payload_storage == "direct-compute-ring":
+            observation["blocks"]["compute_ring_blocks"] = 48
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise StageError(
             "CONFIG_READY", ["parse", str(template_path)], 1, "", repr(error),
@@ -978,7 +1006,8 @@ def compile_rate_plan(
     bootstrap = RatePlan.from_artifact_directory(
         bootstrap_artifacts, request.aggregate_gbps,
         request.duration_seconds, request.batch_packets,
-        request.compute_consumer, request.pipeline_stage
+        request.compute_consumer, request.pipeline_stage,
+        unpack_payload_storage=request.unpack_payload_storage,
     )
     group_count = _group_count_for_request(
         request, bootstrap.nant, bootstrap.record_bytes
@@ -1030,7 +1059,8 @@ def compile_rate_plan(
     )
     plan = RatePlan.from_artifact_directory(
         final_artifacts, request.aggregate_gbps, request.duration_seconds,
-        request.batch_packets, request.compute_consumer, request.pipeline_stage
+        request.batch_packets, request.compute_consumer, request.pipeline_stage,
+        unpack_payload_storage=request.unpack_payload_storage,
     )
     if plan.group_count != group_count:
         raise StageError(
@@ -1042,6 +1072,7 @@ def compile_rate_plan(
     )
     plan = dataclasses.replace(
         plan, reorder_horizon_groups=reorder_horizon_groups,
+        unpack_payload_storage=request.unpack_payload_storage,
         worker_cpu_list=request.worker_cpu_list,
         gpu_worker_cpu=request.gpu_worker_cpu,
         sink_cpu_list=request.sink_cpu_list,
@@ -1423,7 +1454,16 @@ def build_qths_bundle(
     ethtool_path: str = "ethtool",
     pipeline_profiler: str = "none",
     nsys_path: str = "/usr/local/cuda-12.8/bin/nsys",
+    source_root: str | None = None,
 ) -> dict[str, str | bytes]:
+    _validate_unpack_payload_storage(
+        plan.unpack_payload_storage, plan.pipeline_stage, plan.compute_consumer
+    )
+    if plan.unpack_payload_storage == "direct-compute-ring" and plan.compute_ring_blocks != 48:
+        raise ValueError("direct-compute-ring requires 48 compute ring blocks")
+    direct = plan.unpack_payload_storage == "direct-compute-ring"
+    if direct and (source_root is None or not pathlib.PurePosixPath(source_root).is_absolute()):
+        raise ValueError("direct ring ownership requires an explicit mirrored source_root")
     if not plan.artifact_files:
         raise ValueError("compiler artifact bundle is required")
     if pipeline_profiler not in ("none", "nsys"):
@@ -1510,9 +1550,9 @@ import json
 import pathlib
 import sys
 
-if len(sys.argv) != 5:
+if len(sys.argv) not in (5, 7):
     raise SystemExit(
-        "usage: validate_worker_ready.py READY CONFIG_ID GEOMETRY_ID WINDOW_BYTES"
+        "usage: validate_worker_ready.py READY CONFIG_ID GEOMETRY_ID WINDOW_BYTES [STORAGE WINDOW_GROUPS]"
     )
 path = pathlib.Path(sys.argv[1])
 value = json.loads(path.read_text())
@@ -1526,6 +1566,11 @@ for name, wanted in expected.items():
         raise SystemExit(f"worker ready {name} mismatch")
 if value.get("schema_version") != 1 or int(value.get("pid", 0)) <= 0:
     raise SystemExit("worker ready metadata is invalid")
+if len(sys.argv) == 7:
+    if (value.get("payload_storage") != sys.argv[5]
+            or value.get("window_groups") != int(sys.argv[6])
+            or value.get("storage", {}).get("private_payload_bytes") != 0):
+        raise SystemExit("direct worker ready storage or logical window mismatch")
 '''
     ingress_numa = plan.effective_ingress_numa_node
     processing_numa = plan.effective_processing_numa_node
@@ -1628,27 +1673,30 @@ report_readiness_failure() {
 '''
     worker_program = processing_prefix + '"$project/vdif_unpack_worker"'
     worker_start = ""
+    worker_options: list[str] = []
     if not receive_only:
-        worker_diagnostics = (
-            " --diagnostics missing-per-second"
-            if plan.unpack_missing_per_second else ""
-        )
+        if plan.unpack_missing_per_second:
+            worker_options += ["--diagnostics", "missing-per-second"]
         if plan.unpack_timing_diagnostics:
-            worker_diagnostics += " --diagnostics timing"
-        pre_timeline_policy = (
-            " --pre-timeline-policy discard"
-            if plan.unpack_start_delay_seconds else ""
-        )
-        fixed_packet_rate = (
-            f" --groups-per-second {plan.packets_per_second}"
-            if plan.packets_per_second else ""
-        )
-        thread_cpus = (
-            f" --thread-cpus {plan.worker_cpu_list}"
-            if plan.worker_cpu_list is not None else ""
-        )
-        worker_start = f'''rm -f "$run_dir/worker.ready"
-{processing_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/worker.exit" {worker_program} --plan "$run_dir/resolved_observation.json" --reorder-horizon-groups {plan.reorder_horizon_groups} --ready-file "$run_dir/worker.ready"{worker_diagnostics}{pre_timeline_policy}{fixed_packet_rate}{thread_cpus} >"$run_dir/worker.log" 2>&1 &
+            worker_options += ["--diagnostics", "timing"]
+        if plan.unpack_start_delay_seconds:
+            worker_options += ["--pre-timeline-policy", "discard"]
+        if plan.packets_per_second:
+            worker_options += ["--groups-per-second", str(plan.packets_per_second)]
+        if plan.worker_cpu_list is not None:
+            worker_options += ["--thread-cpus", plan.worker_cpu_list]
+        ready_expectation = str(plan.window_bytes)
+        worker_result_reset = ""
+        if plan.unpack_payload_storage == "direct-compute-ring":
+            worker_options += ["--payload-storage", plan.unpack_payload_storage,
+                               "--result-json", f"{remote_run_dir}/worker-result.json"]
+            window_groups = (plan.window_bytes // plan.compute_block_bytes
+                             * (plan.records_per_block // plan.nant))
+            ready_expectation = f"0 direct-compute-ring {window_groups}"
+            worker_result_reset = '\nrm -f "$run_dir/worker-result.json"'
+        worker_options_shell = " " + shlex.join(worker_options) if worker_options else ""
+        worker_start = f'''rm -f "$run_dir/worker.ready"{worker_result_reset}
+{processing_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/worker.exit" {worker_program} --plan "$run_dir/resolved_observation.json" --reorder-horizon-groups {plan.reorder_horizon_groups} --ready-file "$run_dir/worker.ready"{worker_options_shell} >"$run_dir/worker.log" 2>&1 &
 echo $! >"$run_dir/worker.pid"
 for _ in $(seq 1 300); do
   if ! kill -0 "$(cat "$run_dir/worker.pid")" 2>/dev/null; then
@@ -1656,7 +1704,7 @@ for _ in $(seq 1 300); do
     exit 1
   fi
   if [[ -f "$run_dir/worker.ready" ]]; then
-    /usr/bin/python3 "$run_dir/validate_worker_ready.py" "$run_dir/worker.ready" {plan.config_id} {plan.geometry_id} {plan.window_bytes}
+    /usr/bin/python3 "$run_dir/validate_worker_ready.py" "$run_dir/worker.ready" {plan.config_id} {plan.geometry_id} {ready_expectation}
     break
   fi
   sleep 0.1
@@ -1727,13 +1775,17 @@ for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " 
   fi
 done
 """
+    ring_cleanup_processes = "" if direct else (
+        "raw-ring " + ("compute-ring " if not receive_only else "")
+        + ("output-ring" if full_gpu_pipeline else "")
+    )
     cleanup = f"""#!/usr/bin/env bash
 set +e
 run_dir={remote_run_dir}
 status=0
 attempts=${{TASK8C_WAIT_ATTEMPTS:-100}}
 wait_sleep=${{TASK8C_WAIT_SLEEP:-0.1}}
-for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " if full_gpu_pipeline else ""}reader raw-ring {"compute-ring " if not receive_only else ""}{"output-ring" if full_gpu_pipeline else ""}; do
+for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " if full_gpu_pipeline else ""}reader {ring_cleanup_processes}; do
   file="$run_dir/$name.pid"
   if [[ -f "$file" ]]; then
     pid=$(cat "$file")
@@ -1843,18 +1895,7 @@ summary = {{
             "--reorder-horizon-groups", str(plan.reorder_horizon_groups),
             "--ready-file", f"{remote_run_dir}/worker.ready",
         ]
-        if plan.worker_cpu_list is not None:
-            worker_argv += ["--thread-cpus", plan.worker_cpu_list]
-        if plan.unpack_missing_per_second:
-            worker_argv += ["--diagnostics", "missing-per-second"]
-        if plan.unpack_timing_diagnostics:
-            worker_argv += ["--diagnostics", "timing"]
-        if plan.unpack_start_delay_seconds:
-            worker_argv += ["--pre-timeline-policy", "discard"]
-        if plan.packets_per_second:
-            worker_argv += [
-                "--groups-per-second", str(plan.packets_per_second)
-            ]
+        worker_argv += worker_options
     bundle: dict[str, str | bytes] = dict(plan.artifact_files)
     bundle.update({
         "supervise.py": supervise,
@@ -1868,6 +1909,58 @@ summary = {{
     if not receive_only:
         bundle["validate_worker_ready.py"] = validate_worker_ready
         bundle["worker-argv.json"] = json.dumps(worker_argv, indent=2) + "\n"
+    if direct:
+        rings = {}
+        commands = {}
+        for role, node in (("raw", ingress_numa), ("compute", processing_numa)):
+            rings[role] = dict(plan.ring_plan["rings"][role], header_bytes=4096)
+            command = (["/usr/bin/numactl", f"--membind={node}"] if node is not None else [])
+            command += [dada_db_path, "-k", f"{int(rings[role]['key'], 16):04x}",
+                        "-b", str(rings[role]["block_bytes"]), "-a", "4096",
+                        "-n", str(rings[role]["blocks"]), "-r", "1", "-p", "-l"]
+            commands[role] = command
+        bundle["direct_ring_owner.py"] = pathlib.Path(__file__).with_name(
+            "task8c_direct_ring_owner.py").read_text()
+        bundle["direct-ring-config.json"] = json.dumps({
+            "source_root": source_root,
+            "probe": str(pathlib.PurePosixPath(qths_binary_dir) / "psrdada_ipc_layout_probe"),
+            "rings": rings, "commands": commands,
+            "process_commands": {
+                "worker": worker_argv,
+                "receiver": (
+                    (["/usr/bin/numactl", f"--membind={ingress_numa}"] if ingress_numa is not None else [])
+                    + [f"{qths_binary_dir}/rdma2dada", "--plan", f"{remote_run_dir}/resolved_observation.json",
+                       "--poll-batch", str(plan.receiver_poll_batch), "--recv-wr-num", str(plan.receiver_wr_num)]
+                    + (["--poll-cpu", str(plan.receiver_poll_cpu)] if plan.receiver_poll_cpu is not None else [])
+                ),
+                "reader": (
+                    (["/usr/bin/numactl", f"--membind={sink_numa}"] if sink_numa is not None else [])
+                    + (["/usr/bin/taskset", "-c", plan.sink_cpu_list] if plan.sink_cpu_list is not None else [])
+                    + [dbnull_path, "-k", consumer_key, "-s", "-z", "-q"]
+                ),
+            },
+        }, indent=2) + "\n"
+        bundle["prepare.sh"] = f'''#!/usr/bin/env bash
+set -euo pipefail
+run_dir={shlex.quote(remote_run_dir)}
+mkdir -p "$run_dir/compute"
+/usr/bin/python3 "$run_dir/direct_ring_owner.py" prepare "$run_dir"
+'''
+        # Retain the established pipeline stop and capability cleanup, replacing
+        # only the direct ring destroy-by-key section with captured-ID removal.
+        bundle["cleanup.sh"] = (
+            cleanup[:cleanup.index("for name in raw ")].replace(
+                '      kill -KILL "$pid" 2>/dev/null\n',
+                '      status=1  # Killing a wrapper does not confirm its child exit.\n'
+                '      kill -KILL "$pid" 2>/dev/null\n',
+            )
+            + '/usr/bin/python3 "$run_dir/direct_ring_owner.py" cleanup "$run_dir" "$status" || status=1\n'
+            + cleanup[cleanup.index('if [[ -f "$run_dir/capability.added"') :]
+        )
+        bundle["start.sh"] = start.replace(
+            f"run_dir={remote_run_dir}\n",
+            f'run_dir={remote_run_dir}\ntouch "$run_dir/pipeline-start.attempted"\n', 1,
+        )
     return bundle
 
 
@@ -2278,6 +2371,8 @@ class SshBackend:
         self._sender_config_evidence: list[dict[str, Any]] = []
         self._compute_consumer = "dbdisk"
         self._pipeline_stage = "full"
+        self._unpack_payload_storage = "window-copy"
+        self._direct_ring_keys: list[str] = []
         self._psrdada_paths = {
             "dada_db": "dada_db",
             "dada_dbdisk": "dada_dbdisk",
@@ -2411,6 +2506,7 @@ class SshBackend:
             self._diagnostic_paths["ethtool"],
             self.pipeline_profiler,
             str(self.nsys_path),
+            source_root=str(pathlib.Path(__file__).resolve().parents[1]),
         ).items():
             path = qths_root / name
             if isinstance(content, bytes):
@@ -2617,6 +2713,9 @@ class SshBackend:
                 1,
                 (self.receiver_host, "vdif_unpack_worker", self.qths_binary_dir / "vdif_unpack_worker"),
             )
+        if plan.unpack_payload_storage == "direct-compute-ring":
+            binaries.append((self.receiver_host, "psrdada_ipc_layout_probe",
+                             self.qths_binary_dir / "psrdada_ipc_layout_probe"))
         if plan.uses_pipeline_worker:
             binaries.insert(
                 2,
@@ -2855,6 +2954,11 @@ class SshBackend:
     def start_pipeline(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
         self._compute_consumer = plan.compute_consumer
         self._pipeline_stage = plan.pipeline_stage
+        self._unpack_payload_storage = plan.unpack_payload_storage
+        self._direct_ring_keys = (
+            [plan.raw_key, plan.compute_key]
+            if plan.unpack_payload_storage == "direct-compute-ring" else []
+        )
         self._ring_prepare_attempted = True
         try:
             self._ssh(
@@ -3218,6 +3322,12 @@ class SshBackend:
                 "worker.log", "worker.ready", "worker-affinity.txt",
                 "worker-argv.json", "unpacked.header",
             ))
+        if plan.unpack_payload_storage == "direct-compute-ring":
+            # Collect the original result before other optional evidence can fail.
+            artifact_names.insert(0, "worker-result.json")
+            artifact_names += [name for name in _DIRECT_RING_ARTIFACTS
+                               if name not in ("direct-ring-prepare-error.json", "direct-ring-cleanup.json",
+                                               "direct-stop-proof.json")]
         if plan.compute_consumer == "dbnull":
             artifact_names.append("reader.exit")
         if plan.uses_pipeline_worker:
@@ -3251,6 +3361,11 @@ class SshBackend:
                 expect_timing_diagnostics=plan.unpack_timing_diagnostics,
                 worker_process=json.loads(
                     (qths_copy / "worker.process.json").read_text()
+                ),
+                unpack_payload_storage=plan.unpack_payload_storage,
+                worker_result_text=(
+                    (qths_copy / "worker-result.json").read_text()
+                    if plan.unpack_payload_storage == "direct-compute-ring" else None
                 ),
             )
             _annotate_unpack_performance(statistics["unpack"], plan)
@@ -3287,6 +3402,9 @@ class SshBackend:
     def cleanup(self, resources: RunResources, run_dir: pathlib.Path) -> dict[str, Any]:
         errors: list[str] = []
         diagnostic_errors: list[str] = []
+        direct_result_unretrieved = False
+        direct_ring_evidence_unretrieved = False
+        direct_removed_keys: list[str] = []
 
         def nonzero_diagnostic(
             completed: subprocess.CompletedProcess[str],
@@ -3346,6 +3464,8 @@ class SshBackend:
                     "worker.log", "worker.ready", "worker-affinity.txt",
                     "worker-argv.json", "compute-ring.log",
                 ))
+            if self._unpack_payload_storage == "direct-compute-ring":
+                diagnostic_names.insert(0, "worker-result.json")
             if self._compute_consumer == "dbnull":
                 diagnostic_names.append("reader.exit")
             if self._pipeline_stage == "full" and self._compute_consumer == "dbnull":
@@ -3363,8 +3483,12 @@ class SshBackend:
                     diagnostic = nonzero_diagnostic(completed)
                     if diagnostic is not None:
                         diagnostic_errors.append(diagnostic)
+                        if name == "worker-result.json":
+                            direct_result_unretrieved = True
                 except Exception as error:
                     diagnostic_errors.append(repr(error))
+                    if name == "worker-result.json":
+                        direct_result_unretrieved = True
             if self._pipeline_stage == "gpu" and self.pipeline_profiler == "nsys":
                 try:
                     completed = self.transport.run(
@@ -3414,7 +3538,50 @@ class SshBackend:
                 diagnostic = nonzero_diagnostic(completed)
                 if diagnostic is not None:
                     diagnostic_errors.append(diagnostic)
-        if self.remote_run_dir and not errors:
+            if self._unpack_payload_storage == "direct-compute-ring":
+                # Cleanup can cause the worker to publish a final failure result.
+                # Never overwrite the collection or pre-stop originals.
+                post_result = diagnostic_root / "worker-result-post-cleanup.json"
+                try:
+                    completed = self.transport.run(self._scp_argv(
+                        f"{self.receiver_host}:{self.remote_run_dir}/worker-result.json",
+                        str(post_result)), "CLEANUP", check=False)
+                    diagnostic = nonzero_diagnostic(completed)
+                    direct_result_unretrieved = diagnostic is not None or not post_result.is_file()
+                    if diagnostic is not None:
+                        diagnostic_errors.append(diagnostic)
+                except Exception as error:
+                    direct_result_unretrieved = True
+                    diagnostic_errors.append(repr(error))
+                for name in _DIRECT_RING_ARTIFACTS:
+                    try:
+                        completed = self.transport.run(self._scp_argv(
+                            f"{self.receiver_host}:{self.remote_run_dir}/{name}",
+                            str(diagnostic_root / name)), "CLEANUP", check=False)
+                        diagnostic = nonzero_diagnostic(completed)
+                        if diagnostic is not None:
+                            diagnostic_errors.append(diagnostic)
+                            if owned_rings and name not in ("direct-ring-prepare-error.json",):
+                                direct_ring_evidence_unretrieved = True
+                    except Exception as error:
+                        diagnostic_errors.append(repr(error))
+                        direct_ring_evidence_unretrieved = True
+                cleanup_report = _load_json_file(diagnostic_root / "direct-ring-cleanup.json", {})
+                removed = cleanup_report.get("removed_keys") if isinstance(cleanup_report, dict) else None
+                known_keys = set(owned_rings + self._direct_ring_keys)
+                if (not isinstance(cleanup_report, dict) or cleanup_report.get("schema_version") != 1
+                        or not isinstance(removed, list)
+                        or any(not isinstance(key, str) or key not in known_keys for key in removed)
+                        or len(set(removed)) != len(removed)):
+                    errors.append("direct ring cleanup ownership report is missing or invalid")
+                    scoped_cleanup_succeeded = False
+                else:
+                    direct_removed_keys = removed
+                    if cleanup_report.get("state") != "CONFIRMED":
+                        errors.append("direct ring cleanup ownership remains UNKNOWN")
+                        scoped_cleanup_succeeded = False
+        if (self.remote_run_dir and not errors and not direct_result_unretrieved
+                and not direct_ring_evidence_unretrieved):
             try:
                 completed = self._ssh(
                     self.receiver_host,
@@ -3443,9 +3610,14 @@ class SshBackend:
         except Exception as error:
             errors.append(repr(error))
         return {
-            "rings_destroyed": owned_rings if scoped_cleanup_succeeded else [],
+            "rings_destroyed": (direct_removed_keys if self._unpack_payload_storage == "direct-compute-ring"
+                                else owned_rings if scoped_cleanup_succeeded else []),
             "capability_removed": capability_added and scoped_cleanup_succeeded,
-            "retained_remote_run_dir": self.remote_run_dir if errors else None,
+            "retained_remote_run_dir": (
+                self.remote_run_dir if errors or direct_result_unretrieved or direct_ring_evidence_unretrieved else None
+            ),
+            "direct_result_unretrieved": direct_result_unretrieved,
+            "direct_ring_evidence_unretrieved": direct_ring_evidence_unretrieved,
             "errors": errors,
             "diagnostic_errors": diagnostic_errors,
             "CLEANUP_RESULT": "PASS" if not errors else "FAIL",
@@ -3584,6 +3756,39 @@ def _validate_staged_stream_metrics(
             "actual": overlap_max,
         })
     return mismatches
+
+
+def _direct_result_requirements(plan: RatePlan) -> dict[tuple[str, ...], Any]:
+    packets = plan.group_count * plan.nant
+    groups_per_block = plan.records_per_block // plan.nant
+    blocks = (plan.group_count + groups_per_block - 1) // groups_per_block
+    root = {
+        "config_id": plan.config_id, "geometry_id": plan.geometry_id,
+        "input_key": int(plan.raw_key, 16), "output_key": int(plan.compute_key, 16),
+        "payload_storage": "direct-compute-ring", "expected_groups": plan.group_count,
+        "emitted_bytes": packets * plan.payload_bytes,
+        "ok": True, "input_eod": True, "eod": True,
+        "station_ids": plan.source["observation"]["station_ids"],
+        "station_accepted_packets": [plan.group_count] * plan.nant,
+        "station_highest_ordinals": [plan.group_count - 1] * plan.nant,
+    }
+    storage = {
+        "payload_storage": "direct-compute-ring", "private_payload_bytes": 0,
+        # Signal bytes exclude the VDIF header carried by each raw record.
+        "payload_copy_bytes": packets * plan.payload_bytes,
+        "received_records": packets, "accepted_packets": packets,
+        "expected_station_packets": packets,
+        "duplicate_packets": 0, "late_packets": 0, "missing_station_packets": 0,
+        "direct_reserved_blocks": blocks, "direct_published_blocks": blocks,
+        "emitted_blocks": blocks, "emitted_bytes": packets * plan.payload_bytes,
+        "direct_active_reservations": 0, "direct_adapter_active_reservations": 0,
+        "direct_ownership_uncertain": False, "fail_stop_owner_cleanup_required": False,
+    }
+    return {
+        **{("unpack", "worker_result", name): expected for name, expected in root.items()},
+        **{("unpack", "worker_result", "storage", name): expected
+           for name, expected in storage.items()},
+    }
 
 
 def _validate_statistics(
@@ -3772,6 +3977,8 @@ def _validate_statistics(
             ("raw", "zero_copy"): True,
             ("raw", "single_transfer"): True,
         })
+    elif plan.unpack_payload_storage == "direct-compute-ring":
+        required.update(_direct_result_requirements(plan))
     else:
         required.update({
             ("unpack", "records"): expected_unpack_records,
@@ -4049,9 +4256,10 @@ def _annotate_unpack_performance(
     unpack: dict[str, Any], plan: RatePlan
 ) -> None:
     service_p95_ns = int(unpack["raw_block_service_ns_p95"])
-    queue_high_watermark = int(unpack["writer_queue_high_watermark"])
-    queue_capacity = int(unpack["writer_queue_capacity"])
-    if service_p95_ns <= 0 or queue_capacity <= 0:
+    direct = plan.unpack_payload_storage == "direct-compute-ring"
+    queue_high_watermark = None if direct else int(unpack["writer_queue_high_watermark"])
+    queue_capacity = None if direct else int(unpack["writer_queue_capacity"])
+    if service_p95_ns <= 0 or (not direct and queue_capacity <= 0):
         raise StageError(
             "COLLECTING", ["validate", "unpack-performance-metrics"], 1,
             json.dumps(unpack, sort_keys=True),
@@ -4071,9 +4279,11 @@ def _annotate_unpack_performance(
             service_capacity_gbps / plan.aggregate_gbps - 1.0
         ),
         "writer_queue_high_watermark_ratio": (
-            queue_high_watermark / queue_capacity
+            None if direct else queue_high_watermark / queue_capacity
         ),
     }
+    if direct:
+        unpack["performance"]["writer_queue_metrics"] = "UNAVAILABLE: direct-compute-ring has no async writer"
 
 
 def _validate_unpack_observability_metrics(unpack: dict[str, Any]) -> None:
@@ -4230,6 +4440,112 @@ def _parse_unpack_timing_diagnostics(
                          "HARNESS_FAIL") from error
 
 
+def _add_unpack_cpu_accounting(unpack: dict[str, Any], worker_process: dict[str, Any] | None) -> None:
+    if worker_process is None:
+        return
+    try:
+        process_cpu = {
+            name: int(worker_process[name])
+            for name in ("elapsed_ns", "user_cpu_ns", "system_cpu_ns", "cpu_time_ns")
+        }
+    except (KeyError, TypeError, ValueError) as error:
+        raise StageError(
+            "COLLECTING", ["parse", "worker.process.json"], 1,
+            json.dumps(worker_process, sort_keys=True), repr(error), "HARNESS_FAIL",
+        ) from error
+    if (any(value < 0 for value in process_cpu.values())
+            or process_cpu["elapsed_ns"] <= 0
+            or process_cpu["cpu_time_ns"] != process_cpu["user_cpu_ns"] + process_cpu["system_cpu_ns"]
+            or unpack["payload_copy_bytes"] <= 0):
+        raise StageError(
+            "COLLECTING", ["validate", "worker-process-accounting"], 1,
+            json.dumps(worker_process, sort_keys=True),
+            "invalid unpack process CPU accounting", "HARNESS_FAIL",
+        )
+    process_cpu["payload_bytes"] = unpack["payload_copy_bytes"]
+    process_cpu["average_cpu_cores"] = process_cpu["cpu_time_ns"] / process_cpu["elapsed_ns"]
+    process_cpu["cpu_seconds_per_payload_gb"] = process_cpu["cpu_time_ns"] / unpack["payload_copy_bytes"]
+    unpack["process_cpu"] = process_cpu
+
+
+def _add_missing_per_second(unpack: dict[str, Any], worker_log: str, expected: bool) -> None:
+    matches = re.findall(
+        r"VDIF missing per second:\s*second_index=(\d+)\s+"
+        r"vdif_seconds=(\d+)\s+missing=(\d+)", worker_log,
+    )
+    if expected and not matches:
+        raise StageError("COLLECTING", ["parse", "worker.log"], 1, worker_log,
+                         "missing per-second unpack diagnostics")
+    if not matches:
+        return
+    values = [dict(zip(("second_index", "vdif_seconds", "missing"), map(int, row)))
+              for row in matches]
+    first_second = values[0]["vdif_seconds"]
+    if any(item["second_index"] != index or item["vdif_seconds"] != first_second + index
+           for index, item in enumerate(values)):
+        raise StageError("COLLECTING", ["parse", "worker.log"], 1, worker_log,
+                         "per-second unpack diagnostics are not contiguous")
+    if sum(item["missing"] for item in values) != unpack["missing_station"]:
+        raise StageError("COLLECTING", ["parse", "worker.log"], 1, worker_log,
+                         "per-second missing sum does not match missing_station")
+    unpack["missing_packets_per_second"] = values
+
+
+def _parse_direct_unpack_result(text: str | None, expect_timing: bool) -> dict[str, Any]:
+    try:
+        value = json.loads(text) if text is not None else None
+        if not isinstance(value, dict) or type(value.get("schema_version")) is not int or value["schema_version"] != 1:
+            raise ValueError("missing or invalid schema1 worker result")
+        storage = value["storage"]
+        if not isinstance(storage, dict):
+            raise ValueError("storage is not an object")
+        for name in ("pid", "input_key", "output_key", "expected_groups", "emitted_bytes"):
+            if type(value[name]) is not int or value[name] < 0:
+                raise ValueError(f"invalid {name}")
+        if value["pid"] <= 0:
+            raise ValueError("invalid pid")
+        for name in ("ok", "input_eod", "eod"):
+            if type(value[name]) is not bool:
+                raise ValueError(f"invalid {name}")
+        for name in ("config_id", "geometry_id", "payload_storage"):
+            if not isinstance(value[name], str):
+                raise ValueError(f"invalid {name}")
+        for name in ("station_ids", "station_accepted_packets", "station_highest_ordinals"):
+            if not isinstance(value[name], list) or any(type(n) is not int or n < 0 for n in value[name]):
+                raise ValueError(f"invalid {name}")
+        for name in (
+            "private_payload_bytes", "payload_copy_bytes", "received_records", "accepted_packets",
+            "expected_station_packets", "duplicate_packets", "late_packets", "missing_station_packets",
+            "direct_reserved_blocks", "direct_published_blocks", "direct_active_reservations",
+            "direct_adapter_active_reservations", "direct_reservations_high_watermark",
+            "emitted_blocks", "emitted_bytes", "raw_block_service_samples",
+            "raw_block_service_ns_total", "raw_block_service_ns_p50", "raw_block_service_ns_p95",
+        ):
+            if type(storage[name]) is not int or storage[name] < 0:
+                raise ValueError(f"invalid storage.{name}")
+        for name in ("direct_ownership_uncertain", "fail_stop_owner_cleanup_required"):
+            if type(storage[name]) is not bool:
+                raise ValueError(f"invalid storage.{name}")
+        if not isinstance(storage["payload_storage"], str):
+            raise ValueError("invalid storage.payload_storage")
+        timing = value["timing_diagnostics"]
+        if (not isinstance(timing, dict) or timing.get("enabled") is not expect_timing
+                or (expect_timing and timing.get("available") is not True)):
+            raise ValueError("direct timing diagnostics are missing or unavailable")
+    except (ValueError, TypeError, KeyError) as error:
+        raise StageError("COLLECTING", ["parse", "worker-result.json"], 1, text or "",
+                         f"invalid direct worker result: {error}", "HARNESS_FAIL") from error
+    unpack = dict(storage)
+    unpack.update({
+        "worker_result": value, "timing_diagnostics": timing,
+        "records": storage["received_records"], "accepted": storage["accepted_packets"],
+        "duplicate": storage["duplicate_packets"], "late": storage["late_packets"],
+        "missing_station": storage["missing_station_packets"],
+        "legacy_metrics": "UNAVAILABLE: direct-compute-ring lifecycle schema1",
+    })
+    return unpack
+
+
 def parse_qths_statistics(
     receiver_log: str,
     worker_log: str,
@@ -4239,8 +4555,20 @@ def parse_qths_statistics(
     expect_missing_per_second: bool = False,
     worker_process: dict[str, Any] | None = None,
     expect_timing_diagnostics: bool = False,
+    unpack_payload_storage: str = "window-copy",
+    worker_result_text: str | None = None,
 ) -> dict[str, Any]:
+    _validate_unpack_payload_storage(
+        unpack_payload_storage, "full" if expect_pipeline_worker else "unpack",
+        "dbnull" if compute_summary.get("consumer") == "dada_dbnull" else "dbdisk",
+    )
     receiver = _parse_receiver_statistics(receiver_log)
+    if unpack_payload_storage == "direct-compute-ring":
+        unpack = _parse_direct_unpack_result(worker_result_text, expect_timing_diagnostics)
+        _add_unpack_cpu_accounting(unpack, worker_process)
+        _add_missing_per_second(unpack, worker_log, expect_missing_per_second)
+        return {"receiver": receiver, "unpack": unpack,
+                "compute": _parse_dbnull_summary(compute_summary, "compute-summary.json")}
     unpack_match = re.search(
         r"VDIF unpack statistics:\s*records=(\d+)\s+accepted=(\d+)\s+"
         r"bad_header=(\d+)\s+invalid_data=(\d+)\s+unknown_station=(\d+)\s+"
@@ -4394,41 +4722,7 @@ def parse_qths_statistics(
     unpack["timing_diagnostics"] = _parse_unpack_timing_diagnostics(
         worker_log, expect_timing_diagnostics
     )
-    if worker_process is not None:
-        try:
-            process_cpu = {
-                name: int(worker_process[name])
-                for name in (
-                    "elapsed_ns", "user_cpu_ns", "system_cpu_ns",
-                    "cpu_time_ns",
-                )
-            }
-        except (KeyError, TypeError, ValueError) as error:
-            raise StageError(
-                "COLLECTING", ["parse", "worker.process.json"], 1,
-                json.dumps(worker_process, sort_keys=True), repr(error),
-                "HARNESS_FAIL",
-            ) from error
-        if (
-            any(value < 0 for value in process_cpu.values())
-            or process_cpu["elapsed_ns"] <= 0
-            or process_cpu["cpu_time_ns"]
-            != process_cpu["user_cpu_ns"] + process_cpu["system_cpu_ns"]
-            or unpack["payload_copy_bytes"] <= 0
-        ):
-            raise StageError(
-                "COLLECTING", ["validate", "worker-process-accounting"], 1,
-                json.dumps(worker_process, sort_keys=True),
-                "invalid unpack process CPU accounting", "HARNESS_FAIL",
-            )
-        process_cpu["payload_bytes"] = unpack["payload_copy_bytes"]
-        process_cpu["average_cpu_cores"] = (
-            process_cpu["cpu_time_ns"] / process_cpu["elapsed_ns"]
-        )
-        process_cpu["cpu_seconds_per_payload_gb"] = (
-            process_cpu["cpu_time_ns"] / unpack["payload_copy_bytes"]
-        )
-        unpack["process_cpu"] = process_cpu
+    _add_unpack_cpu_accounting(unpack, worker_process)
     unpack["station"] = [
         {
             "antenna": int(antenna),
@@ -4441,52 +4735,7 @@ def parse_qths_statistics(
         for antenna, station, observed, accepted, late, highest
         in station_matches
     ]
-    missing_second_matches = re.findall(
-        r"VDIF missing per second:\s*second_index=(\d+)\s+"
-        r"vdif_seconds=(\d+)\s+missing=(\d+)",
-        worker_log,
-    )
-    if expect_missing_per_second and not missing_second_matches:
-        raise StageError(
-            "COLLECTING",
-            ["parse", "worker.log"],
-            1,
-            worker_log,
-            "missing per-second unpack diagnostics",
-        )
-    if missing_second_matches:
-        missing_per_second = [
-            {
-                "second_index": int(second_index),
-                "vdif_seconds": int(vdif_seconds),
-                "missing": int(missing),
-            }
-            for second_index, vdif_seconds, missing in missing_second_matches
-        ]
-        first_vdif_second = missing_per_second[0]["vdif_seconds"]
-        for expected_index, item in enumerate(missing_per_second):
-            if (
-                item["second_index"] != expected_index
-                or item["vdif_seconds"] != first_vdif_second + expected_index
-            ):
-                raise StageError(
-                    "COLLECTING",
-                    ["parse", "worker.log"],
-                    1,
-                    worker_log,
-                    "per-second unpack diagnostics are not contiguous",
-                )
-        if sum(item["missing"] for item in missing_per_second) != unpack[
-            "missing_station"
-        ]:
-            raise StageError(
-                "COLLECTING",
-                ["parse", "worker.log"],
-                1,
-                worker_log,
-                "per-second missing sum does not match missing_station",
-            )
-        unpack["missing_packets_per_second"] = missing_per_second
+    _add_missing_per_second(unpack, worker_log, expect_missing_per_second)
     result = {
         "receiver": receiver,
         "unpack": unpack,
@@ -5029,7 +5278,10 @@ def _compact_evidence(run_dir: pathlib.Path, result: dict[str, Any]) -> str:
     for relative_name in (
         "qths/pipeline-worker-metrics.json",
         "qths-cleanup/pipeline-worker-metrics.json",
-    ):
+        "qths/worker-result.json",
+        "qths-cleanup/worker-result.json",
+        "qths-cleanup/worker-result-post-cleanup.json",
+    ) + tuple(f"{root}/{name}" for root in ("qths", "qths-cleanup") for name in _DIRECT_RING_ARTIFACTS):
         path = run_dir / relative_name
         if not path.is_file():
             continue
@@ -5139,6 +5391,36 @@ def compact_suite_run(suite_root: pathlib.Path, run_id: str,
             if isinstance(value, dict):
                 stages.append(value)
     compact = dict(result)
+    def original_artifacts(relative_names):
+        artifacts = []
+        for relative_name in relative_names:
+            original = run_dir / relative_name
+            if not original.is_file():
+                continue
+            contents = original.read_bytes()
+            try:
+                raw_content = contents.decode("utf-8")
+                encoding = "utf-8"
+            except UnicodeDecodeError:
+                raw_content = base64.b64encode(contents).decode("ascii")
+                encoding = "base64"
+            artifacts.append({
+                "source": relative_name, "sha256": hashlib.sha256(contents).hexdigest(),
+                "encoding": encoding, "raw_content": raw_content,
+            })
+        return artifacts
+
+    worker_results = original_artifacts((
+        "qths/worker-result.json", "qths-cleanup/worker-result.json",
+        "qths-cleanup/worker-result-post-cleanup.json",
+    ))
+    if worker_results:
+        compact["worker_result_artifacts"] = worker_results
+    ring_artifacts = original_artifacts(tuple(
+        f"{root}/{name}" for root in ("qths", "qths-cleanup") for name in _DIRECT_RING_ARTIFACTS
+    ))
+    if ring_artifacts:
+        compact["direct_ring_artifacts"] = ring_artifacts
     profiling = _compact_profiler_artifacts(suite_root, run_dir, run_id)
     if profiling is not None:
         compact["profiling"] = profiling
@@ -5530,6 +5812,10 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--unpack-payload-storage", choices=("window-copy", "direct-compute-ring"),
+        default="window-copy", help="direct-compute-ring requires unpack/dbnull",
+    )
+    parser.add_argument(
         "--worker-cpu-list",
         help="ordered coordinator,worker...,writer CPU mapping for unpack",
     )
@@ -5703,6 +5989,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         args.duration_seconds,
         compute_consumer=args.compute_consumer,
         pipeline_stage=args.pipeline_stage,
+        unpack_payload_storage=args.unpack_payload_storage,
         missing_wait_ms=args.missing_wait_ms if args.missing_wait_ms is not None else 200.0,
         station_skew_reserve_ms=(
             args.station_skew_reserve_ms

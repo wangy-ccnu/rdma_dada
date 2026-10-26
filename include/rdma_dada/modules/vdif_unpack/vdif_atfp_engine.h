@@ -15,6 +15,39 @@ namespace rdma_dada {
 namespace modules {
 namespace vdif_unpack {
 
+enum class AtfpPayloadStorage { WindowCopy, DirectComputeRing };
+
+// A physical writer lease, not a modulo-indexed pointer. Tokens are physical
+// block indices [0, compute_ring_blocks); generations strictly increase on
+// reuse.
+struct AtfpDirectBlockLease {
+    std::uint64_t block_sequence;
+    std::uint64_t token;
+    std::uint64_t generation;
+    std::uint8_t* data;
+    std::uint64_t capacity;
+};
+
+// Non-owning external storage boundary. The coordinator alone calls these
+// methods; workers only copy to its validated, disjoint destinations. Reserve
+// acquires FIFO blocks and can apply downstream backpressure. Publish commits
+// exactly valid_bytes in sequence. Failed Publish must retain the reservation.
+// Reserve is not assumed failure/exception atomic. Unknown acquisition remains
+// visible in statistics until Abort (including owner cleanup) proves success.
+// Abort is fail-stop: never publish unfinished bytes, and leave external ring
+// cleanup to its owner if safe cancellation is unavailable. No implicit stop,
+// zero-byte commits, or automatic restart are permitted by this interface.
+class AtfpDirectBlockStore {
+   public:
+    virtual ~AtfpDirectBlockStore() {}
+    virtual bool Reserve(std::uint64_t block_sequence,
+                         std::uint64_t valid_bytes, AtfpDirectBlockLease* lease,
+                         std::string* error) = 0;
+    virtual bool Publish(const AtfpDirectBlockLease& lease,
+                         std::uint64_t valid_bytes, std::string* error) = 0;
+    virtual bool Abort(std::string* error) = 0;
+};
+
 struct VdifAtfpWorkerTiming {
     int cpu;
     AtfpTimingAggregate parse;
@@ -23,6 +56,15 @@ struct VdifAtfpWorkerTiming {
 };
 
 struct VdifAtfpStatistics {
+    AtfpPayloadStorage payload_storage;
+    std::uint64_t private_payload_bytes;
+    std::uint64_t direct_reserved_blocks;
+    std::uint64_t direct_published_blocks;
+    std::uint64_t direct_active_reservations;
+    // Known counts exclude a Reserve that failed/threw after acquisition.
+    // False is restored only after successful cleanup or a proven Reserve.
+    bool direct_ownership_uncertain;
+    std::uint64_t direct_reservations_high_watermark;
     bool timing_diagnostics_enabled;
     AtfpTimingAggregate worker_parse;
     AtfpTimingAggregate worker_copy;
@@ -95,6 +137,14 @@ public:
     VdifAtfpUnpackEngine();
     ~VdifAtfpUnpackEngine();
 
+    // Select before Prepare. With a direct store, emitters are unused and may
+    // be empty; all output is published through the store on this coordinator.
+    // Store must outlive transfer operations. Successful transfers may repeat;
+    // a failed/aborted direct engine must be replaced after owner cleanup.
+    bool ConfigureDirectStore(AtfpDirectBlockStore* store, std::string* error);
+    // Coordinator only, between Consume/Finish calls, after workers quiesce.
+    // Idempotent; false retains unresolved ownership and permits a retry.
+    bool AbortDirectTransfer(std::string* error);
     bool Prepare(const VdifUnpackConfig& config,
                  const PipelineConfig& pipeline,
                  const VdifUnpackLayout& layout,
@@ -140,6 +190,12 @@ public:
     std::uint64_t prepared_window_bytes() const;
 
 private:
+    bool ConsumeRawBlockAsyncImpl(const std::uint8_t* data,
+                                  std::uint64_t size,
+                                  std::uint64_t raw_block_sequence,
+                                  const VdifAtfpBlockEmitter& emit,
+                                  std::string* error);
+    bool FinishAsyncImpl(const VdifAtfpBlockEmitter& emit, std::string* error);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

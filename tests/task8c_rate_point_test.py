@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import importlib.util
+import copy
+from contextlib import contextmanager
 import dataclasses
 import hashlib
 import io
@@ -11,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -27,6 +30,7 @@ PRODUCTION_MULTI_STATION_CONFIG = (
     / "multi-station-sender-production.json"
 )
 sys.path.insert(0, str(SCRIPT.parent))
+sys.path.insert(0, str(SCRIPT.parents[1]))
 SPEC = importlib.util.spec_from_file_location("task8c_rate_point", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
@@ -5396,6 +5400,696 @@ class Task5FullHostEntryTest(unittest.TestCase):
                             os.kill(int(path.read_text()), 15)
                         except ProcessLookupError:
                             pass
+
+
+class DirectComputeRatePointTests(unittest.TestCase):
+    def plan(self, **changes):
+        return dataclasses.replace(
+            make_plan(compute_consumer="dbnull", pipeline_stage="unpack",
+                      compute_ring_blocks=48),
+            unpack_payload_storage="direct-compute-ring", **changes,
+        )
+
+    def worker_result(self, plan):
+        packets = plan.group_count * plan.nant
+        blocks = math.ceil(plan.group_count / (plan.records_per_block // plan.nant))
+        return {
+            "schema_version": 1, "pid": 123,
+            "config_id": plan.config_id, "geometry_id": plan.geometry_id,
+            "input_key": int(plan.raw_key, 16),
+            "output_key": int(plan.compute_key, 16),
+            "payload_storage": "direct-compute-ring", "ok": True,
+            "expected_groups": plan.group_count,
+            "emitted_bytes": packets * plan.payload_bytes,
+            "input_eod": True, "eod": True,
+            "station_ids": plan.source["observation"]["station_ids"],
+            "station_accepted_packets": [plan.group_count] * plan.nant,
+            "station_highest_ordinals": [plan.group_count - 1] * plan.nant,
+            "timing_diagnostics": {"enabled": False},
+            "storage": {
+                "payload_storage": "direct-compute-ring",
+                "private_payload_bytes": 0,
+                "payload_copy_bytes": packets * plan.payload_bytes,
+                "direct_reserved_blocks": blocks, "direct_published_blocks": blocks,
+                "direct_active_reservations": 0,
+                "direct_adapter_active_reservations": 0,
+                "direct_reservations_high_watermark": 2,
+                "direct_ownership_uncertain": False,
+                "fail_stop_owner_cleanup_required": False,
+                "received_records": packets, "accepted_packets": packets,
+                "duplicate_packets": 0, "late_packets": 0,
+                "missing_station_packets": 0, "expected_station_packets": packets,
+                "emitted_blocks": blocks, "emitted_bytes": packets * plan.payload_bytes,
+                "raw_block_service_samples": blocks, "raw_block_service_ns_total": 10 * blocks,
+                "raw_block_service_ns_p50": 10, "raw_block_service_ns_p95": 12,
+            },
+        }
+
+    def parse(self, plan, value):
+        received = plan.group_count * plan.nant
+        return MODULE.parse_qths_statistics(
+            f"Receive summary: accepted={received}, wrong_length=0, published={received}, "
+            "blocks=10, partial_blocks=1, cq_tail_records=0",
+            "direct close has no legacy summary\n",
+            {"consumer": "dada_dbnull", "exit_code": 0,
+             "zero_copy": True, "single_transfer": True},
+            expect_pipeline_worker=False, unpack_payload_storage=plan.unpack_payload_storage,
+            worker_result_text=value,
+        )
+
+    def test_selector_defaults_and_scope(self):
+        self.assertEqual(MODULE.RateRequest(1, 1).unpack_payload_storage, "window-copy")
+        self.assertEqual(make_plan().unpack_payload_storage, "window-copy")
+        MODULE.RateRequest(1, 1, pipeline_stage="unpack", compute_consumer="dbnull",
+                           unpack_payload_storage="direct-compute-ring").validate()
+        for stage, consumer in (("full", "dbnull"), ("gpu", "dbnull"),
+                                ("receive", "dbnull"), ("unpack", "dbdisk")):
+            with self.subTest(stage=stage, consumer=consumer), self.assertRaises(ValueError):
+                MODULE.RateRequest(1, 1, pipeline_stage=stage, compute_consumer=consumer,
+                                   unpack_payload_storage="direct-compute-ring").validate()
+        with self.assertRaises(ValueError):
+            MODULE.RateRequest(1, 1, unpack_payload_storage="typo").validate()
+
+    def test_cli_preserves_explicit_direct_and_zero_warmup(self):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            code = MODULE.main([
+                "--aggregate-gbps", "30.2505", "--duration-seconds", "60",
+                "--receiver-host", "qths2", "--pipeline-stage", "unpack",
+                "--compute-consumer", "dbnull", "--unpack-payload-storage", "direct-compute-ring",
+                "--warmup-runs", "0", "--measured-runs", "3", "--dry-run",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["unpack_payload_storage"], "direct-compute-ring")
+
+    def test_compile_direct48_preserves_a469_window33_horizon416(self):
+        request = MODULE.RateRequest(30.2505, 60.0, pipeline_stage="unpack",
+                                     compute_consumer="dbnull", unpack_start_delay_seconds=1,
+                                     unpack_payload_storage="direct-compute-ring")
+        base = self.plan()
+        resolved = dict(base.resolved_plan)
+        source = json.loads(PRODUCTION_MULTI_STATION_CONFIG.read_text())
+        resolved["source_json"] = json.dumps(source)
+        groups = MODULE._fixed_packets_per_second(30.2505, 469, 4128) * 60
+        compiled = dataclasses.replace(base, resolved_plan=resolved,
+                                       records_per_block=469 * 26, group_count=groups)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            with mock.patch.object(MODULE, "_run_observation_compiler"), \
+                    mock.patch.object(MODULE.RatePlan, "from_artifact_directory", return_value=compiled):
+                plan = MODULE.compile_rate_plan(request, PRODUCTION_MULTI_STATION_CONFIG,
+                                                pathlib.Path("/tmp/compiler"), root,
+                                                compiler_executor=object())
+            for name in ("observation.bootstrap.json", "observation.json"):
+                observation = json.loads((root / name).read_text())
+                self.assertEqual(observation["blocks"]["compute_ring_blocks"], 48)
+            self.assertEqual(observation["blocks"]["window_blocks"], 33)
+            self.assertEqual(observation["blocks"]["raw_ring_blocks"], 16)
+            self.assertEqual(observation["processing"]["modules"], [])
+        self.assertEqual(plan.reorder_horizon_groups, 416)
+        self.assertEqual(plan.unpack_payload_storage, "direct-compute-ring")
+        self.assertEqual(plan.preparation_groups * 60, plan.group_count)
+
+    def test_ready_requires_direct_mode_private_zero_and_logical_window(self):
+        plan = self.plan()
+        bundle = MODULE.build_qths_bundle(plan, "/tmp/direct-ready", source_root=str(SCRIPT.parents[1]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            validator = root / "validate.py"
+            validator.write_text(bundle["validate_worker_ready.py"])
+            ready_path = root / "ready.json"
+            ready = {"schema_version": 1, "pid": 123, "config_id": plan.config_id,
+                     "geometry_id": plan.geometry_id, "window_bytes": 0,
+                     "payload_storage": "direct-compute-ring", "window_groups": 2048,
+                     "storage": {"private_payload_bytes": 0}}
+            argv = [sys.executable, str(validator), str(ready_path), plan.config_id,
+                    plan.geometry_id, "0", "direct-compute-ring", "2048"]
+            for field, wrong in ((None, None), ("payload_storage", "window-copy"),
+                                 ("window_bytes", plan.window_bytes), ("window_groups", 48)):
+                value = dict(ready)
+                if field:
+                    value[field] = wrong
+                ready_path.write_text(json.dumps(value))
+                result = subprocess.run(argv, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode == 0, field is None, result.stderr)
+        self.assertIn(f"{plan.geometry_id} 0 direct-compute-ring 2048", bundle["start.sh"])
+
+    def test_executed_worker_argv_equals_ledger(self):
+        plan = self.plan(worker_cpu_list="14,15,16,17,18,19", numa_node=1,
+                         unpack_start_delay_seconds=1, packets_per_second=42,
+                         unpack_missing_per_second=True, unpack_timing_diagnostics=True)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            bundle = MODULE.build_qths_bundle(plan, str(root), source_root=str(SCRIPT.parents[1]))
+            (root / "supervise.py").write_text(
+                "import json,pathlib,sys\n"
+                "pathlib.Path(sys.argv[1]).with_name('actual.json').write_text(json.dumps(sys.argv[2:]))\n")
+            launch = next(line for line in bundle["start.sh"].splitlines()
+                          if '"$run_dir/worker.exit"' in line)
+            result = subprocess.run(["bash", "-c", f'run_dir={root}\nproject=/home/user/wy/rdma_dada/build-linux\n{launch}\nwait\n'],
+                                    text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            actual = json.loads((root / "actual.json").read_text())
+        self.assertEqual(actual, json.loads(bundle["worker-argv.json"]))
+        self.assertIn("--payload-storage", actual)
+        self.assertEqual(actual[actual.index("--payload-storage") + 1], "direct-compute-ring")
+        self.assertEqual(actual[actual.index("--result-json") + 1], f"{root}/worker-result.json")
+
+    def test_direct_success_has_real_metrics_and_no_legacy_zeros(self):
+        plan = self.plan(unpack_start_delay_seconds=1, preparation_groups=100)
+        value = self.worker_result(plan)
+        statistics = self.parse(plan, json.dumps(value))
+        MODULE._validate_statistics(statistics, plan, "")
+        MODULE._annotate_unpack_performance(statistics["unpack"], plan)
+        self.assertEqual(statistics["unpack"]["payload_copy_bytes"],
+                         plan.group_count * plan.nant * plan.payload_bytes)
+        for name in ("bad_header", "incomplete_groups", "fully_missing_groups", "writer_queue_capacity"):
+            self.assertNotIn(name, statistics["unpack"])
+        self.assertIsNone(statistics["unpack"]["performance"]["writer_queue_high_watermark_ratio"])
+        self.assertEqual(statistics["unpack"]["worker_result"], value)
+
+    def test_missing_invalid_direct_result_fails_closed(self):
+        plan = self.plan()
+        for text in (None, "", "{invalid", "[]", "{}"):
+            with self.subTest(text=text), self.assertRaises(MODULE.StageError):
+                self.parse(plan, text)
+
+    def test_direct_closure_rejects_deficits_identity_eod_and_ownership(self):
+        plan = self.plan()
+        mutations = [
+            ("storage", "payload_copy_bytes", plan.group_count * plan.nant * plan.record_bytes),
+            ("storage", "accepted_packets", 1), ("storage", "received_records", 1),
+            ("storage", "expected_station_packets", 1), ("storage", "private_payload_bytes", 1),
+            ("storage", "direct_reserved_blocks", 1), ("storage", "direct_published_blocks", 1),
+            ("storage", "emitted_blocks", 1), ("storage", "emitted_bytes", 1),
+            ("storage", "direct_active_reservations", 1),
+            ("storage", "direct_adapter_active_reservations", 1),
+            ("storage", "direct_ownership_uncertain", True),
+            ("storage", "fail_stop_owner_cleanup_required", True),
+            ("storage", "duplicate_packets", 1), ("storage", "late_packets", 1),
+            ("storage", "missing_station_packets", 1),
+            (None, "config_id", "wrong"), (None, "geometry_id", "wrong"),
+            (None, "input_key", 1), (None, "output_key", 1),
+            (None, "expected_groups", 1), (None, "emitted_bytes", 1),
+            (None, "station_ids", [102, 101]), (None, "station_accepted_packets", [1, 1]),
+            (None, "station_highest_ordinals", [0, 0]),
+            (None, "input_eod", False), (None, "eod", False), (None, "ok", False),
+        ]
+        for section, name, wrong in mutations:
+            with self.subTest(section=section, field=name), self.assertRaises(MODULE.StageError):
+                value = self.worker_result(plan)
+                (value[section] if section else value)[name] = wrong
+                statistics = self.parse(plan, json.dumps(value))
+                MODULE._validate_statistics(statistics, plan, "")
+
+    def test_compaction_preserves_original_result_on_success_and_first_failure(self):
+        for outcome in ("PASS", "PRODUCT_FAIL"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                suite = pathlib.Path(directory)
+                run = suite / "measured-01"
+                cleanup = run / "qths-cleanup"
+                cleanup.mkdir(parents=True)
+                original = '{"ok":false,"storage":{"direct_active_reservations":3}}\n'
+                (cleanup / "worker-result.json").write_text(original)
+                (run / "qths").mkdir()
+                earlier = '{ "ok": false, "storage": {} }\n\n'
+                (run / "qths/worker-result.json").write_text(earlier)
+                result = {"TEST_RESULT": outcome, "cleanup": {"CLEANUP_RESULT": "PASS"}}
+                if outcome != "PASS":
+                    result["failure"] = {"stage": "COLLECTING", "argv": ["finish.sh"],
+                                         "exit_code": 1, "stderr": "first failure"}
+                compact = MODULE.compact_suite_run(suite, "measured-01", result)
+                artifact = compact["worker_result_artifacts"][1]
+                self.assertEqual(artifact["raw_content"], original)
+                self.assertEqual(artifact["encoding"], "utf-8")
+                self.assertEqual(artifact["sha256"], hashlib.sha256(original.encode()).hexdigest())
+                saved = json.loads((suite / "runs/measured-01.json").read_text())
+                self.assertEqual(saved["worker_result_artifacts"], compact["worker_result_artifacts"])
+                for item, expected in zip(saved["worker_result_artifacts"], (earlier, original)):
+                    self.assertEqual(item["raw_content"].encode("utf-8"), expected.encode("utf-8"))
+                    self.assertEqual(hashlib.sha256(item["raw_content"].encode("utf-8")).hexdigest(),
+                                     item["sha256"])
+                self.assertEqual({path.name for path in (suite / "runs").iterdir()},
+                                 {"measured-01.json", "measured-01.evidence.log"})
+                self.assertEqual(compact["TEST_RESULT"], outcome)
+                self.assertIn(original.strip(), (suite / "runs/measured-01.evidence.log").read_text())
+                self.assertFalse(run.exists())
+                if outcome != "PASS":
+                    self.assertEqual(compact["failure"]["stderr"], "first failure")
+
+    def test_collection_cleanup_and_compaction_preserve_direct_result(self):
+        plan = self.plan()
+        test_case = self
+
+        class ArtifactTransport(RecordingTransport):
+            result_text = None
+            post_cleanup_text = None
+            pre_cleanup_text = None
+            cleanup_ran = False
+
+            def run(self, argv, stage, check=True):
+                if stage == "CLEANUP" and any(item.endswith("/cleanup.sh") for item in argv):
+                    self.cleanup_ran = True
+                    self.result_text = self.post_cleanup_text
+                if argv[0] == "scp":
+                    name = pathlib.PurePosixPath(argv[-2]).name
+                    result_text = (self.pre_cleanup_text if stage == "CLEANUP" and not self.cleanup_ran
+                                   else self.result_text)
+                    if name == "worker-result.json" and result_text is None:
+                        self.calls.append(("run", stage, list(argv)))
+                        if check:
+                            raise MODULE.StageError(stage, argv, 1, "", "worker result missing")
+                        return MODULE.subprocess.CompletedProcess(argv, 1, "", "worker result missing")
+                    if name == "worker-result.json":
+                        text = result_text
+                    elif name == "worker.log":
+                        text = "direct lifecycle close\n"
+                    elif name == "receiver.log":
+                        packets = plan.group_count * plan.nant
+                        text = (f"Receive summary: accepted={packets}, wrong_length=0, published={packets}, "
+                                "blocks=10, partial_blocks=1, cq_tail_records=0\n")
+                    elif name == "compute-summary.json":
+                        text = json.dumps({"consumer": "dada_dbnull", "exit_code": 0,
+                                           "zero_copy": True, "single_transfer": True})
+                    elif name == "worker.process.json":
+                        text = json.dumps({"elapsed_ns": 10, "user_cpu_ns": 2,
+                                           "system_cpu_ns": 1, "cpu_time_ns": 3,
+                                           "returncode": 0, "pid": 123})
+                    elif name == "direct-ring-cleanup.json":
+                        text = json.dumps({"schema_version": 1, "state": "CONFIRMED",
+                                           "removed_keys": [plan.raw_key, plan.compute_key], "errors": []})
+                    else:
+                        text = "{}"
+                    pathlib.Path(argv[-1]).write_text(text)
+                return super().run(argv, stage, check)
+
+        initial = json.dumps(self.worker_result(plan)) + "\n"
+        final = initial + "\n"
+        for payload, post in ((initial, final), ("{broken\n", final), (None, final), (None, None)):
+            with self.subTest(payload=payload is not None), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                transport = ArtifactTransport()
+                transport.result_text = payload
+                transport.post_cleanup_text = post
+                transport.pre_cleanup_text = payload + " \n" if payload is not None else None
+                live = MODULE.SshBackend(transport=transport, project_root=root,
+                                         known_hosts=root / "known-hosts")
+                live.remote_run_dir = "/tmp/direct-collection-fixture"
+                live._pipeline_stage = "unpack"
+                live._compute_consumer = "dbnull"
+                live._unpack_payload_storage = "direct-compute-ring"
+
+                class Backend(FakeBackend):
+                    def collect(self, selected, run_dir):
+                        return live.collect(selected, run_dir)
+
+                    def cleanup(self, resources, run_dir):
+                        return live.cleanup(resources, run_dir)
+
+                with mock.patch.object(MODULE, "nic_counter_evidence", return_value={}):
+                    result = MODULE.RatePointController(Backend(), root, "measured-01").run(plan)
+                valid = payload is not None and payload.startswith('{"schema_version"')
+                test_case.assertEqual(result["TEST_RESULT"], "PASS" if valid else "HARNESS_FAIL")
+                test_case.assertEqual(result["cleanup"]["CLEANUP_RESULT"], "PASS")
+                failure = result.get("failure")
+                compact = MODULE.compact_suite_run(root, "measured-01", result)
+                test_case.assertEqual(compact.get("failure"), failure)
+                if payload is not None:
+                    originals = compact["worker_result_artifacts"]
+                    test_case.assertEqual({item["source"] for item in originals},
+                                          {"qths/worker-result.json", "qths-cleanup/worker-result.json",
+                                           "qths-cleanup/worker-result-post-cleanup.json"})
+                    for item in originals:
+                        expected = (post if "post-cleanup" in item["source"] else
+                                    transport.pre_cleanup_text if item["source"].startswith("qths-cleanup/")
+                                    else payload)
+                        test_case.assertEqual(item["raw_content"], expected)
+                        test_case.assertEqual(hashlib.sha256(item["raw_content"].encode()).hexdigest(),
+                                              hashlib.sha256(expected.encode()).hexdigest())
+                    test_case.assertIn("direct_ring_artifacts", compact)
+                elif post is not None:
+                    artifact, = compact["worker_result_artifacts"]
+                    test_case.assertEqual(artifact["source"], "qths-cleanup/worker-result-post-cleanup.json")
+                    test_case.assertEqual(artifact["raw_content"], post)
+                    test_case.assertEqual(artifact["sha256"], hashlib.sha256(post.encode()).hexdigest())
+                    test_case.assertIn("worker result missing", compact["failure"]["stderr"])
+                    test_case.assertIsNone(compact["cleanup"]["retained_remote_run_dir"])
+                else:
+                    test_case.assertIn("worker result missing", compact["failure"]["stderr"])
+                    test_case.assertNotIn("worker_result_artifacts", compact)
+                    test_case.assertEqual(compact["cleanup"]["retained_remote_run_dir"],
+                                          live.remote_run_dir)
+                    test_case.assertFalse(any("rm" in call[2] and "-rf" in call[2]
+                                              and live.receiver_host in call[2]
+                                              for call in transport.calls))
+
+
+class DirectRingOwnershipTests(unittest.TestCase):
+    @contextmanager
+    def owner_fixture(self, *, exit_code=0, delay=0, incomplete=False):
+        from scripts.multiserver.pipeline_runtime import LinuxPlatform, ring_footprint
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            allocator = root / "fake-dada-db"
+            allocator.write_text(f"#!{sys.executable}\nimport time\ntime.sleep({delay})\nraise SystemExit({exit_code})\n")
+            allocator.chmod(0o755)
+            bundle = MODULE.build_qths_bundle(
+                DirectComputeRatePointTests().plan(), str(root), dada_db_path=str(allocator),
+                source_root=str(SCRIPT.parents[1]),
+            )
+            (root / "supervise.py").write_text(bundle["supervise.py"])
+            namespace = {"__name__": "direct_owner_test"}
+            exec(compile(bundle["direct_ring_owner.py"], "direct_ring_owner.py", "exec"), namespace)
+            config = json.loads(bundle["direct-ring-config.json"])
+            (root / "direct-ring-config.json").write_text(bundle["direct-ring-config.json"])
+            ipc = dict(max_readers=8, header_buffers=8, exclusive_create=True)
+            rows, made, removals = {}, set(), []
+            platform = LinuxPlatform({})
+
+            def objects():
+                for role, ring in config["rings"].items():
+                    record_path = root / f"{role}-ring.process.json"
+                    if role in made or not record_path.exists():
+                        continue
+                    record = json.loads(record_path.read_text())
+                    if record["state"] != "EXITED" or record["returncode"] != 0:
+                        continue
+                    made.add(role)
+                    family = ring_footprint(ring, ipc)
+                    partial = incomplete is True or incomplete == role
+                    for index, item in enumerate(family[:-1] if partial else family):
+                        row = dict(key=item["key"], uid=os.getuid(), cuid=os.getuid(), ctime=123,
+                                   perms=0o2666 if item["kind"] == "shm" else 0o666)
+                        if item["kind"] == "shm":
+                            row.update(shmid=1000 + len(rows), size=item["size"],
+                                       cpid=record["pid"], nattch=0)
+                        else:
+                            row.update(semid=1000 + len(rows), nsems=item["nsems"])
+                        rows[(item["kind"], item["key"])] = row
+                return copy.deepcopy(rows)
+
+            def remove(kind, identifier, command, *args):
+                self.assertEqual(command, 0)
+                matches = [key for key, row in rows.items()
+                           if key[0] == kind and row[kind + "id"] == identifier]
+                self.assertEqual(len(matches), 1)
+                removals.append((kind, identifier))
+                del rows[matches[0]]
+                return 0
+
+            with mock.patch.object(platform, "_objects", side_effect=objects), \
+                    mock.patch.object(platform.libc, "shmctl", side_effect=lambda *a: remove("shm", *a)), \
+                    mock.patch.object(platform.libc, "semctl", side_effect=lambda *a: remove("sem", *a)):
+                yield root, bundle, namespace, config, platform, ipc, rows, removals
+
+    def test_delayed_failed_allocator_never_gets_token_or_deletes_foreign(self):
+        with self.owner_fixture(exit_code=19, delay=1.1) as fixture:
+            root, bundle, helper, config, platform, ipc, rows, removals = fixture
+            prepared = helper["prepare"](root, config, platform, ipc)
+            self.assertEqual(prepared["state"], "UNKNOWN")
+            self.assertTrue((root / "raw-ring.attempted").exists())
+            self.assertFalse((root / "raw-ring.objects.json").exists())
+            record = json.loads((root / "raw-ring.process.json").read_text())
+            self.assertEqual(record["returncode"], 19)
+            self.assertEqual(record["state"], "EXITED")
+            self.assertGreaterEqual(record["elapsed_ns"], 1_100_000_000)
+            cleaned = helper["cleanup"](root, config, platform)
+            self.assertEqual(cleaned["state"], "UNKNOWN")
+            self.assertEqual(removals, [])
+            self.assertNotIn(" -d ", bundle["cleanup.sh"])
+            for command in config["commands"].values():
+                self.assertNotIn("-w", command)
+                self.assertIn("-p", command)
+                self.assertIn("-l", command)
+
+    def test_incomplete_capture_stays_unknown_and_removes_nothing(self):
+        for partial in (True, "compute"):
+            with self.subTest(partial=partial), self.owner_fixture(incomplete=partial) as fixture:
+                root, bundle, helper, config, platform, ipc, rows, removals = fixture
+                self.assertEqual(helper["prepare"](root, config, platform, ipc)["state"], "UNKNOWN")
+                self.assertEqual((root / "raw-ring.objects.json").exists(), partial == "compute")
+                self.assertFalse((root / "compute-ring.objects.json").exists())
+                cleaned = helper["cleanup"](root, config, platform)
+                self.assertEqual(cleaned["state"], "UNKNOWN")
+                if partial is True:
+                    self.assertEqual(removals, [])
+                else:
+                    self.assertEqual(cleaned["removed_keys"], ["00d2"])
+                    protected = {(kind, row[kind + "id"]) for (kind, _), row in rows.items()}
+                    self.assertFalse(protected.intersection(removals))
+
+    def test_success_keeps_creator_token_and_cleans_only_captured_ids(self):
+        with self.owner_fixture() as fixture:
+            root, bundle, helper, config, platform, ipc, rows, removals = fixture
+            prepared = helper["prepare"](root, config, platform, ipc)
+            self.assertEqual(prepared["state"], "CONFIRMED")
+            originals = {}
+            for role in ("raw", "compute"):
+                path = root / f"{role}-ring.objects.json"
+                originals[role] = path.read_bytes()
+                token = json.loads(originals[role])
+                process = json.loads((root / f"{role}-ring.process.json").read_text())
+                self.assertEqual(token["identity"]["pid"], process["pid"])
+                self.assertEqual(process["returncode"], 0)
+                self.assertNotIn("-w", process["argv"])
+            ids = {(kind, row[kind + "id"]) for (kind, _), row in rows.items()}
+            cleaned = helper["cleanup"](root, config, platform)
+            self.assertEqual(cleaned["state"], "CONFIRMED")
+            self.assertEqual(set(cleaned["removed_keys"]), {"00d2", "00d4"})
+            self.assertEqual(set(removals), ids)
+            self.assertEqual(rows, {})
+            for role, original in originals.items():
+                self.assertEqual((root / f"{role}-ring.objects.json").read_bytes(), original)
+            self.assertEqual(helper["cleanup"](root, config, platform)["state"], "CONFIRMED")
+            suite = root / "compact"
+            snapshot = suite / "measured-01/qths-cleanup"
+            snapshot.mkdir(parents=True)
+            for role, original in originals.items():
+                (snapshot / f"{role}-ring.objects.json").write_bytes(original)
+            (snapshot / "direct-ring-cleanup.json").write_bytes((root / "direct-ring-cleanup.json").read_bytes())
+            compact = MODULE.compact_suite_run(suite, "measured-01", {"TEST_RESULT": "PASS"})
+            preserved = {item["source"]: item for item in compact["direct_ring_artifacts"]}
+            for role, original in originals.items():
+                item = preserved[f"qths-cleanup/{role}-ring.objects.json"]
+                self.assertEqual(item["raw_content"].encode(), original)
+                self.assertEqual(item["sha256"], hashlib.sha256(original).hexdigest())
+
+    def test_changed_fingerprint_refuses_that_ring(self):
+        with self.owner_fixture() as fixture:
+            root, bundle, helper, config, platform, ipc, rows, removals = fixture
+            self.assertEqual(helper["prepare"](root, config, platform, ipc)["state"], "CONFIRMED")
+            self.assertEqual(helper["cleanup"](root, config, platform, stop_status=1)["state"], "UNKNOWN")
+            self.assertEqual(removals, [])
+            token = json.loads((root / "compute-ring.objects.json").read_text())
+            protected_ids = {(item["kind"], item["metadata"][item["kind"] + "id"])
+                             for item in token["objects"]}
+            first = token["objects"][0]
+            rows[(first["kind"], first["metadata"]["key"])]["ctime"] += 1
+            self.assertEqual(helper["cleanup"](root, config, platform)["state"], "UNKNOWN")
+            self.assertFalse(protected_ids.intersection(removals))
+
+    def test_cli_uses_explicit_source_root_and_probe_before_allocation(self):
+        from scripts.multiserver import pipeline_runtime
+        for changed in (False, True):
+            with self.subTest(invalid_abi=changed), self.owner_fixture() as fixture:
+                root, bundle, helper, config, platform, ipc, rows, removals = fixture
+                layout = dict(readers=8, transfers=8, key_bytes=4,
+                              sync_bytes=pipeline_runtime._sync_bytes(ipc) + (8 if changed else 0))
+                probe = root / "fake-layout-probe"
+                probe.write_text(f"#!{sys.executable}\nprint({json.dumps(layout)!r})\n")
+                probe.chmod(0o755)
+                config["probe"] = str(probe)
+                (root / "direct-ring-config.json").write_text(json.dumps(config))
+                with mock.patch.object(pipeline_runtime, "LinuxPlatform", return_value=platform), \
+                        mock.patch.object(sys, "platform", "linux"), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO):
+                    code = helper["main"](["prepare", str(root)])
+                self.assertEqual(code, 1 if changed else 0)
+                if changed:
+                    self.assertFalse((root / "raw-ring.attempted").exists())
+                    self.assertEqual(removals, [])
+                else:
+                    native = json.loads((root / "ipc-layout.json").read_text())
+                    self.assertEqual(native["layout"], layout)
+                    self.assertEqual(native["probe_sha256"], hashlib.sha256(probe.read_bytes()).hexdigest())
+                    self.assertEqual(helper["cleanup"](root, config, platform)["state"], "CONFIRMED")
+
+
+class DirectStopGateTests(unittest.TestCase):
+    @contextmanager
+    def fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            binary = root / "bin"
+            binary.mkdir()
+            bundle = MODULE.build_qths_bundle(
+                DirectComputeRatePointTests().plan(), str(root), qths_binary_dir=str(binary),
+                dbnull_path=str(binary / "dada_dbnull"), source_root=str(SCRIPT.parents[1]),
+            )
+            config = json.loads(bundle["direct-ring-config.json"])
+            for name in ("supervise.py", "cleanup.sh"):
+                (root / name).write_text(bundle[name])
+            journal = {"tokens": {}}
+            for role, ring in config["rings"].items():
+                token_path = root / f"{role}-ring.objects.json"
+                token_path.write_text(json.dumps({"ring": ring, "identity": {"pid": 42}, "objects": []}))
+                (root / f"{role}-ring.attempted").touch()
+                journal["tokens"][role] = {"pid": 42, "sha256": hashlib.sha256(token_path.read_bytes()).hexdigest()}
+            (root / "direct-ring-prepare.json").write_text(json.dumps(journal))
+            helper = {"__name__": "stop_gate_test"}
+            exec(compile(bundle["direct_ring_owner.py"], "direct_ring_owner.py", "exec"), helper)
+            yield root, binary, bundle, config, helper
+
+    def test_generated_cleanup_requires_child_exit_after_wrapper_disappears(self):
+        for transition in ("already_gone", "forced_kill", "normal_exit"):
+            with self.subTest(transition=transition), self.fixture() as fixture:
+                root, binary, bundle, config, helper = fixture
+                # These are executable fake product children; the unchanged
+                # versioned supervisor writes their real wait4 lifecycle.
+                (binary / "vdif_unpack_worker").write_text(
+                    f"#!{sys.executable}\nimport pathlib,signal,time\n"
+                    + ("signal.signal(signal.SIGTERM,signal.SIG_IGN)\n" if transition != "normal_exit" else "")
+                    + f"pathlib.Path({str(root / 'child.ready')!r}).touch()\ntime.sleep(30)\n")
+                for name in ("rdma2dada", "dada_dbnull"):
+                    (binary / name).write_text(f"#!{sys.executable}\nraise SystemExit(0)\n")
+                for path in binary.iterdir():
+                    path.chmod(0o755)
+                receiver = [str(binary / "rdma2dada"), "--plan", str(root / "resolved_observation.json"),
+                            "--poll-batch", "32", "--recv-wr-num", "1024"]
+                commands = {"worker": json.loads(bundle["worker-argv.json"]), "receiver": receiver,
+                            "reader": [str(binary / "dada_dbnull"), "-k", "00d4", "-s", "-z", "-q"]}
+                self.assertEqual(config["process_commands"], commands)
+                config["process_commands"] = commands
+                (root / "direct-ring-config.json").write_text(json.dumps(config))
+                (root / "pipeline-start.attempted").touch()
+                owner_path = SCRIPT.with_name("task8c_direct_ring_owner.py")
+                # Replace only the IPC boundary. The generated shell invokes
+                # the real ownership adapter; no libc IPC operation is possible.
+                (root / "direct_ring_owner.py").write_text(
+                    "import importlib.util,json,pathlib,sys\n"
+                    f"spec=importlib.util.spec_from_file_location('owner',{str(owner_path)!r})\n"
+                    "owner=importlib.util.module_from_spec(spec);spec.loader.exec_module(owner)\n"
+                    "root=pathlib.Path(sys.argv[2])\n"
+                    "class Platform:\n"
+                    " def remove_ring(self,token):\n"
+                    "  with (root/'removed').open('a') as out: out.write(token['ring']['key']+'\\n')\n"
+                    "  return True\n"
+                    "result=owner.cleanup(root,json.loads((root/'direct-ring-config.json').read_text()),Platform(),int(sys.argv[3]))\n"
+                    "raise SystemExit(0 if result['state']=='CONFIRMED' else 1)\n")
+                processes, logs, child_pid = {}, [], None
+                try:
+                    for role in ("receiver", "reader", "worker"):
+                        log = (root / f"{role}.log").open("w")
+                        logs.append(log)
+                        process = subprocess.Popen([sys.executable, str(root / "supervise.py"),
+                                                    str(root / f"{role}.exit"), *commands[role]],
+                                                   stdout=log, stderr=subprocess.STDOUT)
+                        processes[role] = process
+                        (root / f"{role}.pid").write_text(str(process.pid))
+                    for role in ("receiver", "reader"):
+                        self.assertEqual(processes[role].wait(timeout=5), 0)
+                    deadline = time.monotonic() + 5
+                    while not (root / "child.ready").exists() or not (root / "worker.process.json").exists():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    child_pid = int((root / "worker.child.pid").read_text())
+                    worker = processes["worker"]
+                    reaper = threading.Thread(target=worker.wait)
+                    reaper.start()
+                    if transition == "already_gone":
+                        worker.kill()
+                        reaper.join(timeout=5)
+                        self.assertFalse(reaper.is_alive())
+                    environment = dict(os.environ, TASK8C_WAIT_ATTEMPTS="2" if transition != "normal_exit" else "100",
+                                       TASK8C_WAIT_SLEEP="0.02")
+                    completed = subprocess.run(["bash", str(root / "cleanup.sh")], env=environment,
+                                               text=True, capture_output=True, timeout=10, check=False)
+                    reaper.join(timeout=5)
+                    self.assertFalse(reaper.is_alive())
+                    final = json.loads((root / "direct-ring-cleanup.json").read_text())
+                    proof = json.loads((root / "direct-stop-proof.json").read_text())
+                    self.assertEqual(final["stop_proof_sha256"],
+                                     hashlib.sha256((root / "direct-stop-proof.json").read_bytes()).hexdigest())
+                    if transition == "normal_exit":
+                        self.assertEqual(completed.returncode, 0, completed.stderr)
+                        self.assertEqual(final["state"], "CONFIRMED")
+                        self.assertTrue((root / "removed").exists())
+                        self.assertEqual(json.loads((root / "worker.process.json").read_text())["state"], "EXITED")
+                    else:
+                        self.assertIsNotNone(worker.poll())  # wrapper gone
+                        os.kill(child_pid, 0)  # real fake child still alive, not attached to IPC
+                        self.assertEqual(json.loads((root / "worker.process.json").read_text())["state"], "RUNNING")
+                        self.assertNotEqual(completed.returncode, 0)
+                        self.assertEqual(final["state"], "UNKNOWN")
+                        self.assertFalse((root / "removed").exists())
+                        self.assertEqual(worker.returncode, -9)
+                        self.assertEqual(proof["supervisor_stop_status"], 1 if transition == "forced_kill" else 0)
+                finally:
+                    if child_pid is not None and (processes["worker"].poll() is None or
+                            json.loads((root / "worker.process.json").read_text())["state"] != "EXITED"):
+                        try:
+                            os.kill(child_pid, 9)
+                        except ProcessLookupError:
+                            pass
+                    for process in processes.values():
+                        if process.poll() is None:
+                            process.kill()
+                        process.wait(timeout=5)
+                    for log in logs:
+                        log.close()
+
+    def test_missing_or_mismatched_final_lifecycle_never_authorizes_removal(self):
+        for changed in ("missing", "state", "pid", "supervisor_pid", "role", "argv", "exit"):
+            with self.subTest(changed=changed), self.fixture() as fixture:
+                root, binary, bundle, config, helper = fixture
+                config["process_commands"] = {role: [role, "fixed-argv"] for role in ("reader", "worker", "receiver")}
+                (root / "pipeline-start.attempted").touch()
+                for index, (role, argv) in enumerate(config["process_commands"].items()):
+                    child, supervisor = 41000 + index, 42000 + index
+                    (root / f"{role}.pid").write_text(str(supervisor))
+                    (root / f"{role}.child.pid").write_text(str(child))
+                    (root / f"{role}.exit").write_text("0\n")
+                    record = dict(schema_version=1, role=role, pid=child, supervisor_pid=supervisor, argv=argv,
+                                  state="EXITED", returncode=0, started_utc="2030-01-01T00:00:00+00:00",
+                                  ended_utc="2030-01-01T00:00:01+00:00", elapsed_ns=1_000_000_000)
+                    (root / f"{role}.process.json").write_text(json.dumps(record))
+                target = root / "worker.process.json"
+                record = json.loads(target.read_text())
+                if changed == "missing":
+                    target.unlink()
+                elif changed == "exit":
+                    (root / "worker.exit").write_text("1")
+                else:
+                    record[changed] = {"state": "RUNNING", "pid": 1, "supervisor_pid": 1,
+                                       "role": "other", "argv": ["other"]}[changed]
+                    target.write_text(json.dumps(record))
+                platform = mock.Mock()
+                result = helper["cleanup"](root, config, platform)
+                self.assertEqual(result["state"], "UNKNOWN")
+                platform.remove_ring.assert_not_called()
+
+    def test_generated_argv_and_launch_intent_match_stop_bindings(self):
+        plan = DirectComputeRatePointTests().plan(
+            receiver_poll_cpu=13, worker_cpu_list="14,15,16,17,18,19", sink_cpu_list="20", numa_node=1,
+            unpack_start_delay_seconds=1, packets_per_second=1953,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            bundle = MODULE.build_qths_bundle(plan, str(root), source_root=str(SCRIPT.parents[1]))
+            (root / "supervise.py").write_text(
+                "import json,pathlib,sys\n"
+                "pathlib.Path(sys.argv[1]).with_suffix('.actual.json').write_text(json.dumps(sys.argv[2:]))\n")
+            start = bundle["start.sh"]
+            self.assertLess(start.index('touch "$run_dir/pipeline-start.attempted"'),
+                            start.index('"$run_dir/reader.exit"'))
+            for role in ("receiver", "worker", "reader"):
+                launch = next(line for line in start.splitlines() if f'"$run_dir/{role}.exit"' in line)
+                completed = subprocess.run(
+                    ["bash", "-c", f'run_dir={root}\nproject=/home/user/wy/rdma_dada/build-linux\n{launch}\nwait\n'],
+                    text=True, capture_output=True, check=False)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+            actual = {role: json.loads((root / f"{role}.actual.json").read_text())
+                      for role in ("receiver", "worker", "reader")}
+            self.assertEqual(actual, json.loads(bundle["direct-ring-config.json"])["process_commands"])
 
 
 if __name__ == "__main__":

@@ -91,6 +91,10 @@ target_link_libraries(rdma_module_vdif_unpack PUBLIC
     rdma_pipeline_core
     Threads::Threads)
 
+add_library(rdma_unpack_direct_store STATIC src/io/psrdada/direct_compute_ring_store.cpp)
+target_include_directories(rdma_unpack_direct_store PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(rdma_unpack_direct_store PUBLIC rdma_module_vdif_unpack)
+
 add_executable(unpack_copy_benchmark tools/unpack_copy_benchmark.cpp)
 target_link_libraries(unpack_copy_benchmark PRIVATE rdma_module_vdif_unpack)
 
@@ -294,6 +298,16 @@ if(BUILD_TESTING)
     target_link_libraries(vdif_unpack_engine_test PRIVATE rdma_module_vdif_unpack)
     add_executable(vdif_atfp_engine_test tests/vdif_atfp_engine_test.cpp)
     target_link_libraries(vdif_atfp_engine_test PRIVATE rdma_module_vdif_unpack)
+    add_executable(direct_compute_ring_store_test tests/direct_compute_ring_store_test.cpp)
+    target_link_libraries(direct_compute_ring_store_test PRIVATE rdma_unpack_direct_store)
+    add_test(NAME direct_compute_ring_store_test COMMAND direct_compute_ring_store_test)
+    set_tests_properties(direct_compute_ring_store_test PROPERTIES TIMEOUT 30)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME vdif_unpack_direct_fixture_test
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/vdif_unpack_direct_integration_test.py
+                --compiler $<TARGET_FILE:observation_config_compile>)
+        set_tests_properties(vdif_unpack_direct_fixture_test PROPERTIES TIMEOUT 30)
+    endif()
     add_executable(atfp_block_writer_test tests/atfp_block_writer_test.cpp)
     target_link_libraries(atfp_block_writer_test PRIVATE rdma_module_vdif_unpack)
     add_executable(group_block_writer_test tests/group_block_writer_test.cpp)
@@ -447,6 +461,9 @@ if(BUILD_TESTING)
     add_test(
         NAME vdif_atfp_engine_test
         COMMAND vdif_atfp_engine_test)
+    # Test-only final guard for unrecoverable worker/join hangs. This does not
+    # introduce any production packet, reorder or downstream timeout.
+    set_tests_properties(vdif_atfp_engine_test PROPERTIES TIMEOUT 60)
     add_test(
         NAME atfp_block_writer_test
         COMMAND atfp_block_writer_test)
@@ -859,6 +876,7 @@ if(BUILD_RDMA_PIPELINE)
     target_compile_definitions(vdif_unpack_worker PRIVATE _GNU_SOURCE)
     target_link_libraries(vdif_unpack_worker
         PRIVATE
+            rdma_unpack_direct_store
             rdma_module_vdif_unpack
             rdma_pipeline_config
             ${PSRDADA_TARGET}
@@ -870,6 +888,23 @@ if(BUILD_RDMA_PIPELINE)
     if(BUILD_TESTING)
         add_executable(psrdada_ipc_layout_probe tests/psrdada_ipc_layout_probe.c)
         target_link_libraries(psrdada_ipc_layout_probe PRIVATE ${PSRDADA_TARGET})
+        add_executable(direct_compute_ipc_fixture tests/direct_compute_ipc_fixture.cpp)
+        target_link_libraries(direct_compute_ipc_fixture PRIVATE ${PSRDADA_TARGET} Threads::Threads)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME vdif_unpack_direct_ipc_integration_test
+                COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vdif_unpack_direct_integration.py
+                    --worker $<TARGET_FILE:vdif_unpack_worker>
+                    --compiler $<TARGET_FILE:observation_config_compile>
+                    --fixture $<TARGET_FILE:direct_compute_ipc_fixture>
+                    --probe $<TARGET_FILE:psrdada_ipc_layout_probe>
+                    --dada-db ${PSRDADA_RUNTIME_BIN_DIR}/dada_db
+                    --dada-dbdisk ${PSRDADA_RUNTIME_BIN_DIR}/dada_dbdisk
+                    --source ${CMAKE_CURRENT_SOURCE_DIR}
+                    --source-thread-id 019fbaf1-006f-7970-8566-5d3d51086698
+                    --output-dir ${CMAKE_BINARY_DIR}/test-results/direct-ipc)
+            set_tests_properties(vdif_unpack_direct_ipc_integration_test PROPERTIES
+                LABELS "psrdada;integration;direct-compute" SKIP_RETURN_CODE 77 TIMEOUT 900)
+        endif()
         if(Python3_Interpreter_FOUND)
             add_test(
                 NAME multiserver_native_ipc_layout_test
