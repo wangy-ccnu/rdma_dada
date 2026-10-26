@@ -76,6 +76,7 @@ target_include_directories(rdma_pipeline_core
 target_link_libraries(rdma_pipeline_core PUBLIC rdma_pipeline_config)
 
 add_library(rdma_module_vdif_unpack STATIC
+    modules/vdif_unpack/payload_copy.cpp
     modules/vdif_unpack/atfp_block_writer.cpp
     modules/vdif_unpack/fixed_latency_histogram.cpp
     modules/vdif_unpack/project_vdif_v1.cpp
@@ -97,6 +98,12 @@ target_link_libraries(rdma_unpack_direct_store PUBLIC rdma_module_vdif_unpack)
 
 add_executable(unpack_copy_benchmark tools/unpack_copy_benchmark.cpp)
 target_link_libraries(unpack_copy_benchmark PRIVATE rdma_module_vdif_unpack)
+
+if(BUILD_TESTING)
+    add_executable(unpack_payload_copy_test tests/unpack_payload_copy_test.cpp)
+    target_link_libraries(unpack_payload_copy_test PRIVATE rdma_module_vdif_unpack)
+    add_test(NAME unpack_payload_copy_test COMMAND unpack_payload_copy_test)
+endif()
 
 add_library(rdma_observation_compiler STATIC
     src/config/gpu_pipeline_budget.cpp

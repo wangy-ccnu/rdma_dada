@@ -230,6 +230,7 @@ struct WorkerRuntime {
 
     unpack::AtfpPayloadStorage payload_storage =
         unpack::AtfpPayloadStorage::WindowCopy;
+    unpack::PayloadCopyMode copy_mode = unpack::PayloadCopyMode::Memcpy;
     PsrdadaDirectApi direct_api;
     direct_io::DirectComputeRingStore direct_store;
     const rdma_dada::ResolvedObservationPlan* resolved_plan = NULL;
@@ -264,6 +265,16 @@ struct WorkerRuntime {
 bool IsDirect(const WorkerRuntime& runtime) {
     return runtime.payload_storage ==
            unpack::AtfpPayloadStorage::DirectComputeRing;
+}
+
+std::string PayloadCopyJson(const WorkerRuntime& runtime) {
+    const auto& copy = runtime.engine.statistics().payload_copy;
+    const char* mode = unpack::PayloadCopyModeName(runtime.copy_mode);
+    std::ostringstream out;
+    out << "{\"requested_mode\":\"" << mode << "\",\"effective_mode\":\"" << mode
+        << "\",\"nt_bytes\":" << copy.nt_bytes << ",\"cached_bytes\":" << copy.cached_bytes
+        << ",\"store_fence_count\":" << copy.store_fence_count << '}';
+    return out.str();
 }
 
 std::string StorageStatisticsJson(const WorkerRuntime& runtime, bool exit_failed = false) {
@@ -396,7 +407,8 @@ std::string WorkerResultJson(const WorkerRuntime& runtime, int result) {
                          : "false")
                  << ",\"payload_storage\":\""
                  << direct_io::PayloadStorageName(runtime.payload_storage)
-        << "\",\"storage\":" << StorageStatisticsJson(runtime, result != EXIT_SUCCESS)
+        << "\",\"payload_copy\":" << PayloadCopyJson(runtime)
+                 << ",\"storage\":" << StorageStatisticsJson(runtime, result != EXIT_SUCCESS)
                  << ",\"expected_groups\":" << resolved_plan.expected_groups
                  << ",\"emitted_bytes\":" << statistics.emitted_bytes
                  << ",\"input_eod\":"
@@ -557,6 +569,7 @@ bool WriteReadyFile(const std::string& path,
            << "  \"output_key\": " << plan.source.compute_key << ",\n"
            << "  \"payload_storage\": \""
            << direct_io::PayloadStorageName(runtime.payload_storage) << "\",\n"
+           << "  \"payload_copy\": " << PayloadCopyJson(runtime) << ",\n"
            << "  \"storage\": " << StorageStatisticsJson(runtime) << ",\n"
            << "  \"prepared_unix_ns\": " << ClockNanoseconds(CLOCK_REALTIME)
            << ",\n"
@@ -959,6 +972,7 @@ int CloseTransfer(dada_client_t* client, std::uint64_t) {
 void PrintUsage(const char* program) {
     std::cerr << "Usage: " << program << " --plan resolved_observation.json"
               << " [--payload-storage window-copy|direct-compute-ring]"
+              << " [--copy-mode memcpy|non-temporal]"
               << " [--reorder-horizon-groups GROUPS]"
               << " [--ready-file PATH]"
               << " [--result-json PATH]"
@@ -975,6 +989,8 @@ int main(int argc, char** argv) {
     unpack::AtfpPayloadStorage payload_storage =
         unpack::AtfpPayloadStorage::WindowCopy;
     bool payload_storage_selected = false;
+    unpack::PayloadCopyMode copy_mode = unpack::PayloadCopyMode::Memcpy;
+    bool copy_mode_selected = false;
     std::string ready_path;
     std::string result_path;
     std::uint64_t reorder_horizon_groups = 0U;
@@ -995,6 +1011,9 @@ int main(int argc, char** argv) {
         } else if (option == "--payload-storage" && !payload_storage_selected &&
                    direct_io::ParsePayloadStorage(value, &payload_storage)) {
             payload_storage_selected = true;
+        } else if (option == "--copy-mode" && !copy_mode_selected &&
+                   unpack::ParsePayloadCopyMode(value.c_str(), &copy_mode)) {
+            copy_mode_selected = true;
         } else if (option == "--ready-file" && ready_path.empty() &&
                    !value.empty()) {
             ready_path = value;
@@ -1031,6 +1050,16 @@ int main(int argc, char** argv) {
     WorkerRuntime runtime;
     rdma_dada::ResolvedObservationPlan resolved_plan;
     std::string error;
+    if (copy_mode == unpack::PayloadCopyMode::NonTemporal &&
+        payload_storage != unpack::AtfpPayloadStorage::DirectComputeRing) {
+        std::cerr << "vdif_unpack_worker: non-temporal requires direct-compute-ring payload storage\n";
+        return EXIT_FAILURE;
+    }
+    if (!runtime.engine.ConfigureCopyMode(copy_mode, &error)) {
+        std::cerr << "vdif_unpack_worker: " << error << '\n';
+        return EXIT_FAILURE;
+    }
+    runtime.copy_mode = copy_mode;
     if (!rdma_dada::LoadResolvedObservationPlan(
             plan_path, &resolved_plan, &error) ||
         !unpack::BuildVdifUnpackRuntimeFromResolvedPlan(

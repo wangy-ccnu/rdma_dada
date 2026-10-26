@@ -80,6 +80,8 @@ struct VdifAtfpUnpackEngine::Impl {
     std::chrono::steady_clock::time_point previous_raw_block_entry;
     bool has_previous_raw_block_entry;
     AtfpDirectBlockStore* direct_store;
+    PayloadCopyMode copy_mode = PayloadCopyMode::Memcpy;
+    std::vector<PayloadCopyStatistics> worker_copy_statistics;
     std::vector<AtfpDirectBlockLease> direct_leases;
     std::vector<std::uint64_t> physical_generations;
     std::uint64_t next_reserve_sequence;
@@ -241,11 +243,11 @@ struct VdifAtfpUnpackEngine::Impl {
                     std::chrono::steady_clock::now();
                 if (phase == kWorkerParse) ParseRange(data, first, last);
                 if (phase == kWorkerCopy)
-                    timing.copy_bytes = CopyRange<true>(data, first, last);
+                    timing.copy_bytes = CopyRange<true>(data, first, last, worker_index);
                 RecordTiming(&timing.elapsed, begin);
             } else {
                 if (phase == kWorkerParse) ParseRange(data, first, last);
-                if (phase == kWorkerCopy) CopyRange<false>(data, first, last);
+                if (phase == kWorkerCopy) CopyRange<false>(data, first, last, worker_index);
             }
             {
                 std::lock_guard<std::mutex> lock(worker_mutex);
@@ -331,6 +333,15 @@ struct VdifAtfpUnpackEngine::Impl {
                     worker.copy_bytes += timing.copy_bytes;
             }
         }
+        // Preserve the coordinator phase timer's completion-barrier boundary.
+        // Aggregate truth counters once, never from statistics() snapshots.
+        if (phase == kWorkerCopy) {
+            for (const auto& copy : worker_copy_statistics) {
+                statistics.payload_copy.nt_bytes += copy.nt_bytes;
+                statistics.payload_copy.cached_bytes += copy.cached_bytes;
+                statistics.payload_copy.store_fence_count += copy.store_fence_count;
+            }
+        }
     }
 
     void WaitSlotWritable(std::uint64_t slot) {
@@ -412,19 +423,22 @@ struct VdifAtfpUnpackEngine::Impl {
 
     template<bool Timing>
     std::uint64_t CopyRange(const std::uint8_t* data, std::uint64_t first,
-                           std::uint64_t last) {
+                           std::uint64_t last, std::size_t worker_index) {
         std::uint64_t bytes = 0U;
+        PayloadCopyBatch batch(copy_mode);
         for (std::uint64_t index = first; index < last; ++index) {
             const ParsedRecordDescriptor& parsed =
                 parsed_records[static_cast<std::size_t>(index)];
             if ((parsed.flags & kAccepted) == 0U) continue;
             const std::uint8_t* record =
                 data + parsed.record_index * layout.raw_record_bytes;
-            std::memcpy(Payload(parsed.ordinal, parsed.antenna),
+            batch.Copy(Payload(parsed.ordinal, parsed.antenna),
                         record + pipeline.packet_header_bytes,
                         static_cast<std::size_t>(pipeline.packet_payload_bytes));
             if (Timing) bytes += pipeline.packet_payload_bytes;
         }
+        batch.Finish();
+        worker_copy_statistics[worker_index] = batch.statistics();
         return bytes;
     }
 
@@ -746,6 +760,15 @@ bool VdifAtfpUnpackEngine::ConfigureDirectStore(AtfpDirectBlockStore* store,
     return true;
 }
 
+bool VdifAtfpUnpackEngine::ConfigureCopyMode(PayloadCopyMode mode, std::string* error) {
+    if (impl_->prepared) return Fail("copy mode must be selected before Prepare", error);
+    if (!PayloadCopyModeSupported(mode))
+        return Fail("non-temporal payload copy requires x86-64 SSE2", error);
+    impl_->copy_mode = mode;
+    impl_->statistics.copy_mode = mode;
+    return true;
+}
+
 bool VdifAtfpUnpackEngine::AbortDirectTransfer(std::string* error) {
     if (!impl_->direct_store) return Fail("engine has no direct store", error);
     impl_->direct_failed = true;
@@ -808,6 +831,8 @@ bool VdifAtfpUnpackEngine::Prepare(const VdifUnpackConfig& config,
                                    const PipelineConfig& pipeline,
                                    const VdifUnpackLayout& layout,
                                    std::string* error) {
+    if (impl_->copy_mode == PayloadCopyMode::NonTemporal && !impl_->direct_store)
+        return Fail("non-temporal requires direct-compute-ring payload storage", error);
     if (impl_->direct_store && (impl_->direct_failed ||
         impl_->statistics.direct_active_reservations != 0U))
         return Fail("direct engine requires owner cleanup and replacement", error);
@@ -876,6 +901,8 @@ bool VdifAtfpUnpackEngine::Prepare(const VdifUnpackConfig& config,
         static_cast<std::uint8_t>(pipeline.packet_nbit / 2U);
     next->geometry.payload_bytes = pipeline.packet_payload_bytes;
     next->direct_store = impl_->direct_store;
+    next->copy_mode = impl_->copy_mode;
+    next->statistics.copy_mode = impl_->copy_mode;
     if (next->direct_store) {
         if (pipeline.compute_ring_blocks <= config.window_blocks ||
             pipeline.compute_ring_blocks > std::numeric_limits<std::size_t>::max())
@@ -961,6 +988,8 @@ bool VdifAtfpUnpackEngine::BeginTransfer(
     }
     impl_->timeline = timeline;
     impl_->statistics = VdifAtfpStatistics();
+    impl_->statistics.copy_mode = impl_->copy_mode;
+    impl_->worker_copy_statistics.assign(impl_->worker_count, PayloadCopyStatistics());
     impl_->statistics.payload_storage = impl_->direct_store
         ? AtfpPayloadStorage::DirectComputeRing : AtfpPayloadStorage::WindowCopy;
     impl_->statistics.private_payload_bytes = impl_->payload_window.size();

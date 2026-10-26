@@ -1104,6 +1104,48 @@ public:
     void NextTransfer() { next_publish = 0; }
 };
 
+// Removing mode selection, byte aggregation, or fencing must break this test.
+void TestPayloadCopyModeScopeAndAccounting() {
+    std::string error;
+    unpack::VdifAtfpUnpackEngine scope;
+    if (!unpack::PayloadCopyModeSupported(unpack::PayloadCopyMode::NonTemporal)) {
+        Expect(!scope.ConfigureCopyMode(unpack::PayloadCopyMode::NonTemporal, &error),
+               "unsupported NT rejected before prepare");
+    } else {
+        Expect(scope.ConfigureCopyMode(unpack::PayloadCopyMode::NonTemporal, &error), "select NT");
+        Expect(!scope.Prepare(MakeConfig(), MakePipeline(), MakeLayout(), &error),
+               "NT requires direct store");
+    }
+    for (auto mode : {unpack::PayloadCopyMode::Memcpy, unpack::PayloadCopyMode::NonTemporal}) {
+        if (!unpack::PayloadCopyModeSupported(mode)) continue;
+        DirectTestStore store;
+        unpack::VdifAtfpUnpackEngine engine;
+        Expect(engine.ConfigureDirectStore(&store,&error) && engine.ConfigureCopyMode(mode,&error)
+            && engine.Prepare(MakeConfig(),MakePipeline(),MakeLayout(),&error), "copy mode prepares");
+        Expect(engine.statistics().copy_mode==mode,"prepare retains configured copy mode");
+        Expect(!engine.ConfigureCopyMode(mode,&error), "copy mode immutable after prepare");
+        for (bool timing : {false,true}) {
+            store.NextTransfer(); store.output.clear();
+            Expect(engine.BeginTransfer(MakeTimeline(2),false,false,timing,&error), "copy transfer resets");
+            std::vector<std::uint8_t> records;
+            AppendCompleteGroup(&records,0); AppendCompleteGroup(&records,1);
+            Expect(engine.ConsumeRawBlock(records.data(),records.size(),0,{},&error) && engine.Finish({},&error),
+                   "copy transfer completes");
+            const auto& s=engine.statistics();
+            const auto snapshot=s.payload_copy;
+            for(unsigned repeat=0;repeat<4;++repeat) {
+                const auto& again=engine.statistics().payload_copy;
+                Expect(again.nt_bytes==snapshot.nt_bytes && again.cached_bytes==snapshot.cached_bytes
+                    && again.store_fence_count==snapshot.store_fence_count,"copy statistics snapshots are idempotent");
+            }
+            Expect(s.payload_copy.nt_bytes+s.payload_copy.cached_bytes==s.payload_copy_bytes,
+                   "copy truth bytes independent of timing");
+            Expect(s.payload_copy.nt_bytes==0 && s.payload_copy.cached_bytes==240
+                && s.payload_copy.store_fence_count==0, "40-byte spans never stream partial lines");
+        }
+    }
+}
+
 void CompareSemantics(const unpack::VdifAtfpStatistics& a,
                       const unpack::VdifAtfpStatistics& b) {
 #define SAME(field) Expect(a.field == b.field, "storage-independent " #field)
@@ -1139,11 +1181,92 @@ void CompareSemantics(const unpack::VdifAtfpStatistics& a,
 #undef SAME
 }
 
-void TestDirectClassificationMatchesReference() {
+// Variable payloads, source strides and deliberately misaligned external
+// leases expose fixed-4096, partial-line, and full-block-tail-stride bugs.
+void TestVariablePayloadCopyDifferential() {
+    for (unsigned size : {8U,24U,64U,72U,128U,4096U,4104U,8192U})
+    for (unsigned tail : {1U,13U,26U})
+    for (auto mode : {unpack::PayloadCopyMode::Memcpy,unpack::PayloadCopyMode::NonTemporal}) {
+        if (!unpack::PayloadCopyModeSupported(mode)) continue;
+        auto pipeline=MakePipeline(); pipeline.packet_payload_bytes=size;
+        pipeline.packet_samples=size/8; pipeline.records_per_block=78; pipeline.compute_ring_blocks=48;
+        auto config=MakeConfig(); config.window_blocks=33; config.reorder_horizon_groups=416;
+        config.max_window_bytes=858ULL*3*size;
+        auto layout=MakeLayout(); layout.raw_record_bytes=32+size; layout.records_per_raw_block=78;
+        layout.group_bytes=3*size; layout.compute_block_bytes=78*size;
+        layout.window_capacity_groups=858; layout.window_bytes=858ULL*3*size;
+        struct OffsetStore : DirectTestStore {
+            unsigned offset;
+            OffsetStore(unsigned bytes,unsigned off):DirectTestStore(bytes,48),offset(off) {
+                for(auto& slot:slots) slot.data.resize(bytes+64,0xcd);
+            }
+            bool Reserve(std::uint64_t sequence,std::uint64_t bytes,
+                         unpack::AtfpDirectBlockLease* lease,std::string* error) override {
+                if(!DirectTestStore::Reserve(sequence,bytes,lease,error)) return false;
+                lease->data+=offset; return true;
+            }
+        } store(layout.compute_block_bytes,tail);
+        unpack::VdifAtfpUnpackEngine direct,reference;
+        std::string error;
+        Expect(ConfigureObservedDirectTestWorkers(&direct,&error),"variable multiworker selection");
+        Expect(direct.ConfigureDirectStore(&store,&error) && direct.ConfigureCopyMode(mode,&error)
+            && direct.Prepare(config,pipeline,layout,&error) && reference.Prepare(config,pipeline,layout,&error),
+            "variable engines prepare: "+error);
+        auto timeline=MakeTimeline(26+tail); timeline.group_period_ps=pipeline.packet_samples*1000000ULL;
+        for (bool timing : {false,true}) {
+            store.NextTransfer(); store.output.clear();
+            Expect(direct.BeginTransfer(timeline,true,false,timing,&error)
+                && reference.BeginTransfer(timeline,true,false,timing,&error),"variable transfers begin");
+            std::vector<CollectedBlock> output;
+            std::vector<std::uint8_t> golden;
+            for(unsigned first=0;first<26+tail;first+=26)
+                for(unsigned a=0;a<3;++a) for(unsigned g=first;g<std::min(first+26,26+tail);++g)
+                    for(unsigned i=0;i<size;++i) golden.push_back(g==3 && a==1 ? 0 : (g*53+a*41+i+1)&255);
+            for(unsigned block=0;block<2;++block) {
+                std::vector<std::uint8_t> records;
+                for(unsigned g=block*26;g<std::min((block+1)*26,26+tail);++g)
+                    for(unsigned a : {2U,0U,1U}) {
+                        if(g==3 && a==1) continue;
+                        auto record=MakeRecord(g,config.antenna_map[a],a);
+                        record.resize(32+size); unpack::ProjectVdifHeader header={};
+                        Expect(unpack::DecodeProjectVdifV1(record.data(),32,&header,&error),"variable decode");
+                        header.nsamp_per_packet=size/8; header.frame_length_units_8_bytes=(32+size)/8;
+                        Expect(unpack::EncodeProjectVdifV1(header,record.data(),32,&error),"variable encode");
+                        for(unsigned i=0;i<size;++i) record[32+i]=(g*53+a*41+i+1)&255;
+                        Append(&records,record);
+                        if(g==0 && a==0) Append(&records,record);
+                    }
+                // Exercise acceptance order without exceeding one raw lease.
+                for(std::size_t offset=0;offset<records.size();offset+=layout.raw_record_bytes*78) {
+                    auto count=std::min<std::size_t>(layout.raw_record_bytes*78,records.size()-offset);
+                    const unsigned sequence=block*2+offset/(layout.raw_record_bytes*78);
+                    Expect(direct.ConsumeRawBlock(records.data()+offset,count,sequence,{},&error)
+                        && reference.ConsumeRawBlock(records.data()+offset,count,sequence,Collect(&output),&error),
+                        "variable consumes: "+error);
+                }
+            }
+            Expect(direct.Finish({},&error) && reference.Finish(Collect(&output),&error),"variable finishes");
+            std::vector<std::uint8_t> actual,control;
+            for(const auto& b:store.output) actual.insert(actual.end(),b.bytes.begin(),b.bytes.end());
+            for(const auto& b:output) control.insert(control.end(),b.bytes.begin(),b.bytes.end());
+            Expect(actual==golden && actual==control,"variable independent compact-tail bytes");
+            CompareSemantics(direct.statistics(),reference.statistics());
+            const auto& s=direct.statistics();
+            Expect(s.copy_mode==mode,"variable transfer retains configured copy mode");
+            Expect(s.payload_copy.nt_bytes+s.payload_copy.cached_bytes==s.payload_copy_bytes,"variable byte truth");
+            if(mode==unpack::PayloadCopyMode::NonTemporal && size>=128)
+                Expect(s.payload_copy.nt_bytes>0 && s.payload_copy.cached_bytes>0 && s.payload_copy.store_fence_count>0,
+                       "unaligned leases use streamed body plus cached edges");
+        }
+    }
+}
+
+void TestDirectClassificationMatchesReference(unpack::PayloadCopyMode mode=unpack::PayloadCopyMode::Memcpy) {
     unpack::VdifAtfpUnpackEngine direct, reference;
     DirectTestStore store;
     std::string error;
     Expect(direct.ConfigureDirectStore(&store, &error), "direct store selects");
+    Expect(direct.ConfigureCopyMode(mode,&error),"classification selects copy policy");
     const bool workers_configured = ConfigureObservedDirectTestWorkers(&direct, &error);
     Expect(workers_configured,
            "direct classification uses three parse/copy workers: " + error);
@@ -1201,7 +1324,7 @@ void TestDirectClassificationMatchesReference() {
 
 // Wrong full-block plane stride corrupts every partial tail except the full
 // one.
-void TestDirectEveryTailAndMultipleTransfers() {
+void TestDirectEveryTailAndMultipleTransfers(unpack::PayloadCopyMode mode=unpack::PayloadCopyMode::Memcpy) {
     for (unsigned tail = 1; tail <= 26; ++tail) {
         auto pipeline = MakePipeline();
         pipeline.records_per_block = 78;
@@ -1220,6 +1343,7 @@ void TestDirectEveryTailAndMultipleTransfers() {
         std::string error;
         Expect(direct.ConfigureDirectStore(&store, &error),
                "tail selects store");
+        Expect(direct.ConfigureCopyMode(mode,&error),"tail selects copy policy");
         Expect(direct.Prepare(config, pipeline, layout, &error) &&
                    reference.Prepare(config, pipeline, layout, &error),
                "tail engines prepare");
@@ -1275,7 +1399,7 @@ void TestDirectEveryTailAndMultipleTransfers() {
     }
 }
 
-void TestDirectFutureBlocksAndPressureBarrier() {
+void TestDirectFutureBlocksAndPressureBarrier(unpack::PayloadCopyMode mode=unpack::PayloadCopyMode::Memcpy) {
     auto config = MakeConfig();
     config.window_blocks = 4;
     config.max_window_bytes = 960;
@@ -1287,6 +1411,7 @@ void TestDirectFutureBlocksAndPressureBarrier() {
     DirectTestStore store(240, 6);
     unpack::VdifAtfpUnpackEngine engine;
     std::string error;
+    Expect(engine.ConfigureCopyMode(mode,&error),"pressure selects copy policy");
     Expect(
         engine.ConfigureDirectStore(&store, &error) &&
             engine.Configure(config, pipeline, layout, MakeTimeline(6), &error),
@@ -1321,6 +1446,7 @@ void TestDirectFutureBlocksAndPressureBarrier() {
            "pressure barrier covers three parse/copy workers: " + error);
     if (!workers_configured) return;
     Expect(e.ConfigureDirectStore(&pressure, &error) &&
+               e.ConfigureCopyMode(mode, &error) &&
                e.Configure(MakeConfig(), MakePipeline(), MakeLayout(),
                            MakeTimeline(6), &error),
            "direct pressure configures");
@@ -1333,6 +1459,76 @@ void TestDirectFutureBlocksAndPressureBarrier() {
                pressure.output[0].bytes == ExpectedBlock(0, 2, {{0, 0}}),
            "direct pressure publishes copied prefix only after barrier");
     Expect(e.Finish({}, &error), "pressure closes");
+}
+
+// Inspect bytes and completed-copy counters at Publish itself. In this batch
+// group4 forces EnsureFits to publish group0..1 before group4 is copied, so
+// positive NT counters here cannot come from the later copy phase.
+void TestStreamingPressurePrefixPublication() {
+    for (auto mode : {unpack::PayloadCopyMode::Memcpy,unpack::PayloadCopyMode::NonTemporal}) {
+        if (!unpack::PayloadCopyModeSupported(mode)) {
+            std::cout << "streaming pressure NT NOT RUN: unsupported platform\n";
+            continue;
+        }
+        const unsigned payload_bytes=128;
+        auto pipeline=MakePipeline(); pipeline.packet_payload_bytes=payload_bytes; pipeline.packet_samples=16;
+        auto layout=MakeLayout(); layout.raw_record_bytes=160; layout.group_bytes=384;
+        layout.compute_block_bytes=768; layout.window_bytes=1536;
+        auto config=MakeConfig(); config.max_window_bytes=1536;
+        auto timeline=MakeTimeline(6); timeline.group_period_ps=16000000;
+        std::vector<std::uint8_t> first_prefix(768,0);
+        for(unsigned i=0;i<payload_bytes;++i) first_prefix[i]=static_cast<std::uint8_t>(1+i);
+        struct PrefixOracleStore : DirectTestStore {
+            const unpack::VdifAtfpStatistics* observed=NULL;
+            const std::vector<std::uint8_t>& prefix;
+            unpack::PayloadCopyMode mode;
+            bool inspected=false;
+            PrefixOracleStore(const std::vector<std::uint8_t>& golden,unpack::PayloadCopyMode selected)
+                :DirectTestStore(768,4),prefix(golden),mode(selected) {}
+            bool Publish(const unpack::AtfpDirectBlockLease& lease,std::uint64_t size,std::string* error) override {
+                if(lease.block_sequence==0) {
+                    inspected=true;
+                    Expect(size==prefix.size() && std::equal(prefix.begin(),prefix.end(),lease.data),
+                           "EnsureFits publishes independently checked copied128B prefix and missing zeros");
+                    Expect(observed && observed->copy_mode==mode,"pressure publisher observes selected copy mode");
+                    if(observed) {
+                        const auto& copy=observed->payload_copy;
+                        Expect(copy.nt_bytes+copy.cached_bytes==128,"first pressure publication contains only prefix-phase copy evidence");
+                        if(mode==unpack::PayloadCopyMode::NonTemporal)
+                            Expect(copy.nt_bytes>=64 && copy.store_fence_count>0,
+                                   "EnsureFits publication follows positive worker-local NT/fence evidence");
+                        else Expect(copy.nt_bytes==0 && copy.cached_bytes==128 && copy.store_fence_count==0,
+                                    "pressure memcpy control counts cached prefix");
+                    }
+                }
+                return DirectTestStore::Publish(lease,size,error);
+            }
+        } store(first_prefix,mode);
+        unpack::VdifAtfpUnpackEngine engine;
+        std::string error;
+        if(!ConfigureObservedDirectTestWorkers(&engine,&error)) {
+            Expect(false,"streaming pressure requires observed three workers: "+error); return;
+        }
+        Expect(engine.ConfigureCopyMode(mode,&error) && engine.ConfigureDirectStore(&store,&error)
+            && engine.Configure(config,pipeline,layout,timeline,&error),"streaming pressure configures: "+error);
+        // A read-only coordinator-owned reference is captured while quiescent.
+        // The store reads it synchronously on that same coordinator at Publish.
+        store.observed=&engine.statistics();
+        std::vector<std::uint8_t> batch;
+        for(const auto& item : std::vector<std::pair<unsigned,unsigned>>{{0,0},{4,0},{4,1},{4,2}}) {
+            auto record=MakeRecord(item.first,config.antenna_map[item.second],item.second);
+            record.resize(160); unpack::ProjectVdifHeader header={};
+            Expect(unpack::DecodeProjectVdifV1(record.data(),32,&header,&error),"pressure128 record decodes");
+            header.nsamp_per_packet=16; header.frame_length_units_8_bytes=20;
+            Expect(unpack::EncodeProjectVdifV1(header,record.data(),32,&error),"pressure128 record encodes");
+            for(unsigned i=0;i<payload_bytes;++i) record[32+i]=static_cast<std::uint8_t>(1+item.first*53+item.second*41+i);
+            Append(&batch,record);
+        }
+        Expect(engine.ConsumeRawBlock(batch.data(),batch.size(),0,{},&error),"streaming pressure consumes: "+error);
+        Expect(store.inspected && store.output.size()==1 && store.output[0].bytes==first_prefix,
+               "EnsureFits publishes exactly first prefix block before Finish");
+        Expect(engine.Finish({},&error),"streaming pressure EOD finishes: "+error);
+    }
 }
 
 void TestDirectFailuresAbortAndStaleReuse() {
@@ -1732,6 +1928,14 @@ void TestDirectFakeStoreBlockedWaitIsBounded() {
 }  // namespace
 
 int main() {
+    TestStreamingPressurePrefixPublication();
+    if(unpack::PayloadCopyModeSupported(unpack::PayloadCopyMode::NonTemporal)) {
+        TestDirectClassificationMatchesReference(unpack::PayloadCopyMode::NonTemporal);
+        TestDirectEveryTailAndMultipleTransfers(unpack::PayloadCopyMode::NonTemporal);
+        TestDirectFutureBlocksAndPressureBarrier(unpack::PayloadCopyMode::NonTemporal);
+    }
+    TestVariablePayloadCopyDifferential();
+    TestPayloadCopyModeScopeAndAccounting();
     TestNativeMultiworkerCpuSelection();
     TestBackpressureDeadlineFailurePaths();
     TestDirectFakeStoreBlockedWaitIsBounded();

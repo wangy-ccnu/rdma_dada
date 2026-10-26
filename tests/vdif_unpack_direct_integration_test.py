@@ -15,6 +15,24 @@ from scripts import vdif_unpack_direct_integration as runner
 COMPILER = None
 
 class DirectIntegrationFixtureTest(unittest.TestCase):
+    def test_variable_payload_reordered_fixture_has_independent_compact_oracle(self):
+        for size in (8,24,64,72,4096,4104):
+            obs,records,expected=fixture(ROOT,0x400,27,'reordered',payload_bytes=size)
+            self.assertEqual(obs['wire']['samples_per_packet'],size//4)
+            self.assertEqual(len(records),27*2*(32+size))
+            self.assertEqual(len(expected),27*2*size)
+            self.assertEqual(expected[:size],bytes(i&255 for i in range(size)))
+            # Last partial block uses a one-group plane, not a 26-group stride.
+            self.assertEqual(expected[-size:],bytes((26*32+8+i)&255 for i in range(size)))
+            self.assertNotEqual(records[:32],fixture(ROOT,0x400,27,'partial',payload_bytes=size)[1][:32])
+
+    def test_variable_payload_fixture_carries_timestamp_across_second(self):
+        import struct
+        _,records,_=fixture(ROOT,0x400,1000,'partial',payload_bytes=4096)
+        words=struct.unpack('<8I',records[-4128:-4096])
+        self.assertEqual(words[0],1001)
+        self.assertEqual(words[1]&0xffffff,22)
+
     def test_missing_per_second_verifier_requires_enabled_output_and_exact_counts(self):
         line='VDIF missing per second: second_index=0 vdif_seconds=1000 missing='
         with self.subTest('requested diagnostic cannot disappear'):
@@ -134,15 +152,16 @@ class DirectIntegrationFixtureTest(unittest.TestCase):
         import json
         with tempfile.TemporaryDirectory() as d:
             path=pathlib.Path(d)
-            obs,_,_=fixture(ROOT,0x400,27,'partial')
-            (path/'observation.json').write_text(json.dumps(obs))
-            result=subprocess.run([str(COMPILER),'--config',str(path/'observation.json'),
-                '--output-dir',str(path/'artifacts')],capture_output=True,text=True,timeout=10)
-            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            rings=json.loads((path/'artifacts/ring_plan.json').read_text())['rings']
-            self.assertEqual(rings['raw']['block_bytes'],2080)
-            self.assertEqual(rings['compute']['block_bytes'],416)
-            self.assertEqual(rings['compute']['blocks'],48)
+            for size in (8,24,64,72,4096,4104):
+                obs,_,_=fixture(ROOT,0x400,27,'partial',payload_bytes=size)
+                (path/'observation.json').write_text(json.dumps(obs))
+                result=subprocess.run([str(COMPILER),'--config',str(path/'observation.json'),
+                    '--output-dir',str(path/str(size))],capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                rings=json.loads((path/str(size)/'ring_plan.json').read_text())['rings']
+                self.assertEqual(rings['raw']['block_bytes'],52*(32+size))
+                self.assertEqual(rings['compute']['block_bytes'],52*size)
+                self.assertEqual(rings['compute']['blocks'],48)
 
 if __name__=='__main__':
     import argparse

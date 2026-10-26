@@ -2,6 +2,7 @@
 
 #include "rdma_dada/config/pipeline_config.h"
 #include "rdma_dada/modules/vdif_unpack/atfp_block_view.h"
+#include "rdma_dada/modules/vdif_unpack/payload_copy.h"
 #include "rdma_dada/modules/vdif_unpack/vdif_timeline.h"
 #include "rdma_dada/modules/vdif_unpack/vdif_unpack_config.h"
 
@@ -56,6 +57,8 @@ struct VdifAtfpWorkerTiming {
 };
 
 struct VdifAtfpStatistics {
+    PayloadCopyMode copy_mode;
+    PayloadCopyStatistics payload_copy;
     AtfpPayloadStorage payload_storage;
     std::uint64_t private_payload_bytes;
     std::uint64_t direct_reserved_blocks;
@@ -142,6 +145,7 @@ public:
     // Store must outlive transfer operations. Successful transfers may repeat;
     // a failed/aborted direct engine must be replaced after owner cleanup.
     bool ConfigureDirectStore(AtfpDirectBlockStore* store, std::string* error);
+    bool ConfigureCopyMode(PayloadCopyMode mode, std::string* error);
     // Coordinator only, between Consume/Finish calls, after workers quiesce.
     // Idempotent; false retains unresolved ownership and permits a retry.
     bool AbortDirectTransfer(std::string* error);

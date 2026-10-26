@@ -27,18 +27,21 @@ def select_worker_cpus(allowed):
     return selected[:4]
 
 
-def payload(group, antenna):
-    return bytes((group*32+antenna*8+i) & 255 for i in range(8))
+def payload(group, antenna, payload_bytes=8):
+    return bytes((group*32+antenna*8+i) & 255 for i in range(payload_bytes))
 
 
-def fixture(source, key, groups, case):
+def fixture(source, key, groups, case, payload_bytes=8):
+    if payload_bytes < 8 or payload_bytes % 8:
+        raise ValueError('payload_bytes must be a positive multiple of 8')
+    samples=payload_bytes//4
     obs = {
         'schema_version': 1,
         'observation': dict(observation_id='direct-ipc-small', utc_start='2026-01-01-00:16:40',
-            duration_seconds='0.{:012d}'.format(groups*2_000_000), station_ids=[10,11],
+            duration_seconds='{}.{:012d}'.format(groups*samples*1_000_000//10**12,groups*samples*1_000_000%10**12), station_ids=[10,11],
             first_channel_id=20, nchan=2, npol=1, sample_interval_ps=1_000_000),
         'metadata': dict(telescope='PFT_TEST', bandwidth_hz=2_000_000, center_frequency_hz=1_250_000_000),
-        'wire': dict(profile=str(Path(source)/'config/packet_formats/frontend.example-v1.json'), samples_per_packet=2),
+        'wire': dict(profile=str(Path(source)/'config/packet_formats/frontend.example-v1.json'), samples_per_packet=samples),
         'blocks': dict(groups_per_block=26, raw_ring_blocks=16, compute_ring_blocks=48, window_blocks=33),
         'rings': dict(raw_key=hex(key), compute_key=hex(key+2), output_key=hex(key+4)),
         'storage': dict(enabled=True, blocks_per_file=2, direct_io=False),
@@ -47,19 +50,24 @@ def fixture(source, key, groups, case):
             conversion=dict(scale='0.0078125'), output=dict(sample_format='AUTO'), modules=[]),
     }
     pairs = [(g,a) for g in range(groups) for a in range(2) if not(case=='missing' and g==3)]
+    if case=='reordered':
+        pairs=[(g,a) for first in range(0,groups,26) for g in reversed(range(first,min(first+26,groups))) for a in (1,0)]
     if case in ('cancel','invalid'):
         pairs = [(g,0) for g in range(52)]
     records = bytearray()
     for g,a in pairs:
-        words = [1000,(52<<24)|g,(31<<24)|5,0x80000000|(7<<26)|(10+a),0xff010100,(20<<16)|(2<<8)|1,2,0]
-        records.extend(struct.pack('<8I',*words)+payload(g,a))
+        elapsed=g*samples*1_000_000
+        second=1000+elapsed//10**12
+        frame=(elapsed%10**12)//(samples*1_000_000)
+        words = [second,(52<<24)|frame,(31<<24)|((32+payload_bytes)//8),0x80000000|(7<<26)|(10+a),0xff010100,(20<<16)|(2<<8)|1,samples,0]
+        records.extend(struct.pack('<8I',*words)+payload(g,a,payload_bytes))
     if case=='invalid':
         records.append(0xff)
     expected = bytearray()
     for first in range(0,groups,26):
         for a in range(2):
             for g in range(first,min(first+26,groups)):
-                expected.extend(b'\0'*8 if case=='missing' and g==3 else payload(g,a))
+                expected.extend(b'\0'*payload_bytes if case=='missing' and g==3 else payload(g,a,payload_bytes))
     return obs,bytes(records),bytes(expected)
 
 
@@ -78,6 +86,19 @@ def choose_keys(objects, ipc, candidates=None):
 def verify_payload(content, expected):
     if len(content)<4096 or content[4096:]!=expected:
         raise ValueError('PRODUCT_FAIL: compact ATFP payload/length mismatch')
+
+
+def verify_copy_evidence(proof,mode,total,payload_bytes,initial=False):
+    copy=proof.get('payload_copy')
+    if not isinstance(copy,dict) or copy.get('requested_mode')!=mode or copy.get('effective_mode')!=mode:
+        raise ValueError('PRODUCT_FAIL: payload_copy mode missing/stale')
+    if any(type(copy.get(k)) is not int or not 0<=copy[k]<=2**64-1 for k in ('nt_bytes','cached_bytes','store_fence_count')):
+        raise ValueError('PRODUCT_FAIL: payload_copy unsigned fields invalid')
+    nt,cached,fences=(copy[k] for k in ('nt_bytes','cached_bytes','store_fence_count'))
+    if nt+cached!=total or nt%64 or (nt==0)!=(fences==0) or fences>nt//64 or (mode=='memcpy' and nt):
+        raise ValueError('PRODUCT_FAIL: payload_copy byte/fence mismatch')
+    if not initial and mode=='non-temporal' and payload_bytes==4096 and (cached or not nt):
+        raise ValueError('PRODUCT_FAIL: aligned4096 requires all NT')
 
 
 def verify_missing_per_second(text, case, transfers):
@@ -165,11 +186,11 @@ class Session:
         return 'CONFIRMED' if removed else 'UNKNOWN'
 
 
-def run_case(args,root,ipc,mode,case,repetition):
+def run_case(args,root,ipc,mode,case,repetition,copy_mode='memcpy',payload_bytes=8):
     selected_cpus=select_worker_cpus(args.thread_cpus)
-    directory=root/('{}-{}-{}'.format(mode,case,repetition));directory.mkdir(mode=0o700)
+    directory=root/('{}-{}-{}-{}-{}'.format(mode,copy_mode,payload_bytes,case,repetition));directory.mkdir(mode=0o700)
     platform=LinuxPlatform({});session=Session(directory,platform,ipc)
-    result=dict(case=case,payload_storage=mode,repetition=repetition,TEST_RESULT='FAIL',CLEANUP_RESULT='UNKNOWN',
+    result=dict(case=case,payload_storage=mode,copy_mode=copy_mode,payload_bytes=payload_bytes,repetition=repetition,TEST_RESULT='FAIL',CLEANUP_RESULT='UNKNOWN',
         task='Unpack 48-block direct compute window',source_thread_id=args.source_thread_id,
         purpose='small IPC '+case,created_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         retention='retain input identities and original evidence',stage='preflight',
@@ -177,7 +198,7 @@ def run_case(args,root,ipc,mode,case,repetition):
     try:
         key=choose_keys(platform._objects(),ipc)
         groups=900 if case in ('cancel','invalid') else 64*26 if case=='stall' else 52 if case in ('full','continuous') else 27
-        obs,records,expected=fixture(args.source,key,groups,case)
+        obs,records,expected=fixture(args.source,key,groups,case,payload_bytes)
         if case=='reject-plan': obs['blocks']['compute_ring_blocks']=8
         (directory/'observation.json').write_text(json.dumps(obs));(directory/'records.bin').write_bytes(records)
         result['inputs']=dict(observation_sha256=hashlib.sha256((directory/'observation.json').read_bytes()).hexdigest(),
@@ -194,6 +215,7 @@ def run_case(args,root,ipc,mode,case,repetition):
         result['stage']='worker-ready'
         worker=session.spawn([args.worker,'--plan',directory/'artifacts/resolved_observation.json',
             '--payload-storage',mode,'--thread-cpus',','.join(str(c) for c in selected_cpus),
+            '--copy-mode',copy_mode,
             '--reorder-horizon-groups','416','--diagnostics','timing','--diagnostics','missing-per-second',
             '--ready-file',directory/'ready.json','--result-json',directory/'worker-result.json'],'worker')
         if case.startswith('reject-'):
@@ -206,6 +228,7 @@ def run_case(args,root,ipc,mode,case,repetition):
             ready=json.loads((directory/'ready.json').read_text())
             if ready['payload_storage']!=mode or (mode=='direct-compute-ring' and ready['window_bytes']!=0):
                 raise ValueError('PRODUCT_FAIL: incorrect storage/preparation report')
+            verify_copy_evidence(ready,copy_mode,0,payload_bytes,initial=True)
             for transfer in range(2 if case=='continuous' else 1):
                 result['stage']='transfer-'+str(transfer)
                 if case not in ('cancel','stall','invalid'):
@@ -246,6 +269,7 @@ def run_case(args,root,ipc,mode,case,repetition):
                         proof=json.loads((directory/'worker-result.json').read_text())
                         if not proof['ok'] or not proof['input_eod'] or not proof['eod']:
                             raise ValueError('PRODUCT_FAIL: missing clean EOD')
+                        verify_copy_evidence(proof,copy_mode,len(records)//(32+payload_bytes)*payload_bytes,payload_bytes)
                         if mode=='direct-compute-ring' and (proof['storage']['direct_active_reservations'] or proof['storage']['direct_ownership_uncertain']):
                             raise ValueError('PRODUCT_FAIL: successful EOD retains ownership')
             if case=='continuous': session.stop(worker)
@@ -270,6 +294,9 @@ def main():
     for name in ('worker','compiler','fixture','probe','dada-db','dada-dbdisk','source','output-dir'):
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--source-thread-id',required=True)
+    parser.add_argument('--copy-modes',nargs='+',choices=('memcpy','non-temporal'),default=['memcpy'])
+    parser.add_argument('--payload-bytes',nargs='+',type=int,default=[8])
+    parser.add_argument('--cases',nargs='+',choices=('full','partial','missing','continuous','reordered','reject-actual','reject-plan','cancel','invalid','stall'))
     parser.add_argument('--repetitions',type=int,default=3);args=parser.parse_args()
     if sys.platform!='linux': print('SKIP/NOT_RUN: real PSRDADA integration requires Linux');return 77
     if not 1<=args.repetitions<=10: parser.error('repetitions must be 1..10')
@@ -302,7 +329,10 @@ def main():
     for options,accepted in (([],True),(['--payload-storage','window-copy'],True),
         (['--payload-storage','direct-compute-ring'],True),(['--payload-storage','unknown'],False),
         (['--payload-storage','direct-compute-ring','--payload-storage','window-copy'],False),
-        (['--payload-storage'],False)):
+        (['--payload-storage'],False),(['--copy-mode','memcpy'],True),
+        (['--payload-storage','direct-compute-ring','--copy-mode','non-temporal'],True),
+        (['--copy-mode','unknown'],False),(['--copy-mode'],False),
+        (['--copy-mode','memcpy','--copy-mode','non-temporal'],False)):
         command=[str(args.worker),'--plan',str(root/'absent.json')]+options
         checked=subprocess.run(command,capture_output=True,text=True,timeout=5)
         cli.append(dict(argv=command,returncode=checked.returncode,stdout=checked.stdout,stderr=checked.stderr))
@@ -310,15 +340,28 @@ def main():
         if checked.returncode!=1 or usage==accepted:
             manifest['CLI_RESULT']='FAIL';manifest['cli']=cli
             (root/'suite.json').write_text(json.dumps(manifest,indent=2));return 1
+    # Invalid scope must be rejected even before the nonexistent plan is read,
+    # so these probes cannot reach HDU connections or allocate rings.
+    command=[str(args.worker),'--plan',str(root/'absent.json'),'--copy-mode','non-temporal']
+    checked=subprocess.run(command,capture_output=True,text=True,timeout=5)
+    cli.append(dict(argv=command,returncode=checked.returncode,stdout=checked.stdout,stderr=checked.stderr))
+    if checked.returncode!=1 or 'non-temporal requires direct-compute-ring' not in checked.stderr:
+        manifest['CLI_RESULT']='FAIL';manifest['cli']=cli
+        (root/'suite.json').write_text(json.dumps(manifest,indent=2));return 1
     manifest['CLI_RESULT']='PASS';manifest['cli']=cli
     (root/'suite.json').write_text(json.dumps(manifest,indent=2))
+    if any(size<8 or size%8 for size in args.payload_bytes): parser.error('payload bytes must be positive multiples of 8')
     for repetition in range(1,args.repetitions+1):
         for mode in ('window-copy','direct-compute-ring'):
             cases=('full','partial','missing','continuous')+(('reject-actual','reject-plan','cancel','invalid','stall') if mode=='direct-compute-ring' else ())
-            for case in cases:
-                result=run_case(args,root,ipc,mode,case,repetition);manifest['runs'].append(result)
-                (root/'suite.json').write_text(json.dumps(manifest,indent=2))
-                if result['TEST_RESULT']!='PASS' or result['CLEANUP_RESULT']!='CONFIRMED': print(root/'suite.json');return 1
+            for copy_mode in args.copy_modes:
+                if copy_mode=='non-temporal' and mode!='direct-compute-ring': continue
+                for size in args.payload_bytes:
+                    for case in args.cases or cases:
+                        if mode!='direct-compute-ring' and case in ('reject-actual','reject-plan','cancel','invalid','stall'): continue
+                        result=run_case(args,root,ipc,mode,case,repetition,copy_mode,size);manifest['runs'].append(result)
+                        (root/'suite.json').write_text(json.dumps(manifest,indent=2))
+                        if result['TEST_RESULT']!='PASS' or result['CLEANUP_RESULT']!='CONFIRMED': print(root/'suite.json');return 1
     print(root/'suite.json');return 0
 
 

@@ -139,6 +139,13 @@ def _validate_unpack_payload_storage(mode: str, stage: str, consumer: str) -> No
         raise ValueError("direct-compute-ring requires unpack stage with dbnull")
 
 
+def _validate_unpack_copy_mode(mode: str, storage: str, stage: str, consumer: str) -> None:
+    if mode not in ("memcpy", "non-temporal"):
+        raise ValueError("invalid unpack_copy_mode")
+    if mode == "non-temporal" and (storage != "direct-compute-ring" or stage != "unpack" or consumer != "dbnull"):
+        raise ValueError("non-temporal requires unpack/dbnull/direct-compute-ring")
+
+
 @dataclasses.dataclass(frozen=True)
 class RateRequest:
     aggregate_gbps: float
@@ -147,6 +154,7 @@ class RateRequest:
     compute_consumer: str = "dbdisk"
     pipeline_stage: str = "full"
     unpack_payload_storage: str = "window-copy"
+    unpack_copy_mode: str = "memcpy"
     missing_wait_ms: float = 200.0
     station_skew_reserve_ms: float = 200.0
     worker_cpu_list: str | None = None
@@ -203,6 +211,8 @@ class RateRequest:
         _validate_unpack_payload_storage(
             self.unpack_payload_storage, self.pipeline_stage, self.compute_consumer
         )
+        _validate_unpack_copy_mode(self.unpack_copy_mode, self.unpack_payload_storage,
+                                   self.pipeline_stage, self.compute_consumer)
         topology = pipeline_topology(self.pipeline_stage)
         if type(self.unpack_timing_diagnostics) is not bool or (
             self.unpack_timing_diagnostics and not topology.uses_unpack_worker
@@ -400,6 +410,7 @@ class RatePlan:
     artifact_files: dict[str, bytes]
     pipeline_stage: str = "full"
     unpack_payload_storage: str = "window-copy"
+    unpack_copy_mode: str = "memcpy"
     gpu_pipeline_budget: dict[str, Any] = dataclasses.field(default_factory=dict)
     reorder_horizon_groups: int = 0
     worker_cpu_list: str | None = None
@@ -530,6 +541,7 @@ class RatePlan:
         pipeline_stage: str = "full",
         worker_cpu_list: str | None = None,
         unpack_payload_storage: str = "window-copy",
+        unpack_copy_mode: str = "memcpy",
     ) -> "RatePlan":
         root = pathlib.Path(artifact_directory)
         base_required = (
@@ -625,6 +637,7 @@ class RatePlan:
         if compute_consumer not in ("dbdisk", "dbnull"):
             raise ValueError("compute_consumer must be dbdisk or dbnull")
         _validate_unpack_payload_storage(unpack_payload_storage, pipeline_stage, compute_consumer)
+        _validate_unpack_copy_mode(unpack_copy_mode, unpack_payload_storage, pipeline_stage, compute_consumer)
         if unpack_payload_storage == "direct-compute-ring" and int(compute["blocks"]) != 48:
             raise ValueError("direct-compute-ring requires 48 compute ring blocks")
         pipeline_topology(pipeline_stage)
@@ -653,6 +666,7 @@ class RatePlan:
             artifact_files=files,
             pipeline_stage=pipeline_stage,
             unpack_payload_storage=unpack_payload_storage,
+            unpack_copy_mode=unpack_copy_mode,
             gpu_pipeline_budget=(
                 report.get("gpu_pipeline_budget", {})
                 if isinstance(report.get("gpu_pipeline_budget", {}), dict)
@@ -1008,6 +1022,7 @@ def compile_rate_plan(
         request.duration_seconds, request.batch_packets,
         request.compute_consumer, request.pipeline_stage,
         unpack_payload_storage=request.unpack_payload_storage,
+        unpack_copy_mode=request.unpack_copy_mode,
     )
     group_count = _group_count_for_request(
         request, bootstrap.nant, bootstrap.record_bytes
@@ -1061,6 +1076,7 @@ def compile_rate_plan(
         final_artifacts, request.aggregate_gbps, request.duration_seconds,
         request.batch_packets, request.compute_consumer, request.pipeline_stage,
         unpack_payload_storage=request.unpack_payload_storage,
+        unpack_copy_mode=request.unpack_copy_mode,
     )
     if plan.group_count != group_count:
         raise StageError(
@@ -1073,6 +1089,7 @@ def compile_rate_plan(
     plan = dataclasses.replace(
         plan, reorder_horizon_groups=reorder_horizon_groups,
         unpack_payload_storage=request.unpack_payload_storage,
+        unpack_copy_mode=request.unpack_copy_mode,
         worker_cpu_list=request.worker_cpu_list,
         gpu_worker_cpu=request.gpu_worker_cpu,
         sink_cpu_list=request.sink_cpu_list,
@@ -1462,6 +1479,8 @@ def build_qths_bundle(
     if plan.unpack_payload_storage == "direct-compute-ring" and plan.compute_ring_blocks != 48:
         raise ValueError("direct-compute-ring requires 48 compute ring blocks")
     direct = plan.unpack_payload_storage == "direct-compute-ring"
+    _validate_unpack_copy_mode(plan.unpack_copy_mode, plan.unpack_payload_storage,
+                               plan.pipeline_stage, plan.compute_consumer)
     if direct and (source_root is None or not pathlib.PurePosixPath(source_root).is_absolute()):
         raise ValueError("direct ring ownership requires an explicit mirrored source_root")
     if not plan.artifact_files:
@@ -1550,7 +1569,7 @@ import json
 import pathlib
 import sys
 
-if len(sys.argv) not in (5, 7):
+if len(sys.argv) not in (5, 7, 8):
     raise SystemExit(
         "usage: validate_worker_ready.py READY CONFIG_ID GEOMETRY_ID WINDOW_BYTES [STORAGE WINDOW_GROUPS]"
     )
@@ -1566,11 +1585,18 @@ for name, wanted in expected.items():
         raise SystemExit(f"worker ready {name} mismatch")
 if value.get("schema_version") != 1 or int(value.get("pid", 0)) <= 0:
     raise SystemExit("worker ready metadata is invalid")
-if len(sys.argv) == 7:
+if len(sys.argv) >= 7:
     if (value.get("payload_storage") != sys.argv[5]
             or value.get("window_groups") != int(sys.argv[6])
             or value.get("storage", {}).get("private_payload_bytes") != 0):
         raise SystemExit("direct worker ready storage or logical window mismatch")
+if len(sys.argv) == 8:
+    copy = value.get("payload_copy")
+    if (not isinstance(copy, dict) or copy.get("requested_mode") != sys.argv[7]
+            or copy.get("effective_mode") != sys.argv[7]
+            or any(type(copy.get(k)) is not int or copy[k] != 0
+                   for k in ("nt_bytes", "cached_bytes", "store_fence_count"))):
+        raise SystemExit("worker ready payload_copy mismatch")
 '''
     ingress_numa = plan.effective_ingress_numa_node
     processing_numa = plan.effective_processing_numa_node
@@ -1693,6 +1719,9 @@ report_readiness_failure() {
             window_groups = (plan.window_bytes // plan.compute_block_bytes
                              * (plan.records_per_block // plan.nant))
             ready_expectation = f"0 direct-compute-ring {window_groups}"
+            if plan.unpack_copy_mode == "non-temporal":
+                worker_options += ["--copy-mode", plan.unpack_copy_mode]
+                ready_expectation += f" {plan.unpack_copy_mode}"
             worker_result_reset = '\nrm -f "$run_dir/worker-result.json"'
         worker_options_shell = " " + shlex.join(worker_options) if worker_options else ""
         worker_start = f'''rm -f "$run_dir/worker.ready"{worker_result_reset}
@@ -3794,6 +3823,11 @@ def _direct_result_requirements(plan: RatePlan) -> dict[tuple[str, ...], Any]:
 def _validate_statistics(
     statistics: dict[str, Any], plan: RatePlan, expected_sample_prefix: str
 ) -> None:
+    if plan.unpack_payload_storage == "direct-compute-ring":
+        worker_result = statistics.get("unpack", {}).get("worker_result", {})
+        _validate_payload_copy(worker_result.get("payload_copy"), plan.unpack_copy_mode,
+                               worker_result.get("storage", {}).get("payload_copy_bytes"),
+                               plan.payload_bytes)
     source_json = plan.resolved_plan.get("source_json", "")
     try:
         source_document = json.loads(source_json)
@@ -4491,6 +4525,30 @@ def _add_missing_per_second(unpack: dict[str, Any], worker_log: str, expected: b
     unpack["missing_packets_per_second"] = values
 
 
+def _validate_payload_copy(copy: Any, mode: str, total: Any, payload_bytes: int | None = None) -> None:
+    try:
+        if copy is None and mode == "memcpy":
+            return  # legacy result: unavailable, never invented counters
+        if not isinstance(copy, dict):
+            raise ValueError("missing payload_copy")
+        if copy.get("requested_mode") != mode or copy.get("effective_mode") != mode:
+            raise ValueError("payload_copy requested/effective mode mismatch")
+        for name in ("nt_bytes", "cached_bytes", "store_fence_count"):
+            if type(copy.get(name)) is not int or not 0 <= copy[name] <= 2**64-1:
+                raise ValueError("invalid unsigned payload_copy." + name)
+        nt, cached, fences = (copy[k] for k in ("nt_bytes", "cached_bytes", "store_fence_count"))
+        if type(total) is not int or total < 0 or nt + cached != total or nt % 64:
+            raise ValueError("payload_copy byte conservation/alignment mismatch")
+        if (nt == 0) != (fences == 0) or fences > nt // 64:
+            raise ValueError("payload_copy fence count mismatch")
+        if mode == "memcpy" and nt:
+            raise ValueError("memcpy contains NT bytes")
+        if mode == "non-temporal" and payload_bytes == 4096 and (cached or not nt or not fences):
+            raise ValueError("4096-aligned payload_copy must be all NT with positive fences")
+    except (ValueError, TypeError, KeyError) as error:
+        raise StageError("COLLECTING", ["validate", "payload_copy"], 1, "", str(error), "PRODUCT_FAIL") from error
+
+
 def _parse_direct_unpack_result(text: str | None, expect_timing: bool) -> dict[str, Any]:
     try:
         value = json.loads(text) if text is not None else None
@@ -4537,6 +4595,7 @@ def _parse_direct_unpack_result(text: str | None, expect_timing: bool) -> dict[s
                          f"invalid direct worker result: {error}", "HARNESS_FAIL") from error
     unpack = dict(storage)
     unpack.update({
+        "payload_copy": value.get("payload_copy"),
         "worker_result": value, "timing_diagnostics": timing,
         "records": storage["received_records"], "accepted": storage["accepted_packets"],
         "duplicate": storage["duplicate_packets"], "late": storage["late_packets"],
@@ -5279,6 +5338,8 @@ def _compact_evidence(run_dir: pathlib.Path, result: dict[str, Any]) -> str:
         "qths/pipeline-worker-metrics.json",
         "qths-cleanup/pipeline-worker-metrics.json",
         "qths/worker-result.json",
+        "qths/worker.ready",
+        "qths/worker-argv.json",
         "qths-cleanup/worker-result.json",
         "qths-cleanup/worker-result-post-cleanup.json",
     ) + tuple(f"{root}/{name}" for root in ("qths", "qths-cleanup") for name in _DIRECT_RING_ARTIFACTS):
@@ -5416,6 +5477,34 @@ def compact_suite_run(suite_root: pathlib.Path, run_id: str,
     ))
     if worker_results:
         compact["worker_result_artifacts"] = worker_results
+    copy_artifacts = original_artifacts(tuple(
+        f"{root}/{name}" for root in ("qths", "qths-cleanup")
+        for name in ("worker.ready", "worker-argv.json", "worker-result.json")
+    ))
+    if copy_artifacts:
+        compact["payload_copy_artifacts"] = copy_artifacts
+    copy_plan = manifest.get("plan", {})
+    if result.get("TEST_RESULT") == "PASS" and copy_plan.get("unpack_copy_mode", "memcpy") == "non-temporal":
+        try:
+            ready = json.loads((run_dir / "qths/worker.ready").read_text())
+            argv = json.loads((run_dir / "qths/worker-argv.json").read_text())
+            final = json.loads((run_dir / "qths/worker-result.json").read_text())
+            if not isinstance(ready, dict) or not isinstance(final, dict):
+                raise ValueError("payload_copy ready/final must be objects")
+            storage = final.get("storage")
+            if not isinstance(storage, dict):
+                raise ValueError("payload_copy final storage must be an object")
+            if (not isinstance(argv, list) or argv.count("--copy-mode") != 1
+                    or argv[argv.index("--copy-mode") + 1] != "non-temporal"):
+                raise ValueError("payload_copy argv mismatch")
+            _validate_payload_copy(ready.get("payload_copy"), "non-temporal", 0)
+            _validate_payload_copy(final.get("payload_copy"), "non-temporal",
+                                   storage.get("payload_copy_bytes"),
+                                   copy_plan.get("resolved_plan", {}).get("resolved", {}).get("payload_bytes"))
+        except (OSError, ValueError, TypeError, KeyError, IndexError, StageError) as error:
+            compact["TEST_RESULT"] = "HARNESS_FAIL"
+            compact["failure"] = {"stage": "ARTIFACT_COMPACTION", "argv": ["validate", "payload_copy"],
+                "exit_code": 1, "stdout": "", "stderr": str(error), "classification": "HARNESS_FAIL"}
     ring_artifacts = original_artifacts(tuple(
         f"{root}/{name}" for root in ("qths", "qths-cleanup") for name in _DIRECT_RING_ARTIFACTS
     ))
@@ -5815,6 +5904,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--unpack-payload-storage", choices=("window-copy", "direct-compute-ring"),
         default="window-copy", help="direct-compute-ring requires unpack/dbnull",
     )
+    parser.add_argument("--unpack-copy-mode", choices=("memcpy", "non-temporal"), default="memcpy")
     parser.add_argument(
         "--worker-cpu-list",
         help="ordered coordinator,worker...,writer CPU mapping for unpack",
@@ -5990,6 +6080,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         compute_consumer=args.compute_consumer,
         pipeline_stage=args.pipeline_stage,
         unpack_payload_storage=args.unpack_payload_storage,
+        unpack_copy_mode=args.unpack_copy_mode,
         missing_wait_ms=args.missing_wait_ms if args.missing_wait_ms is not None else 200.0,
         station_skew_reserve_ms=(
             args.station_skew_reserve_ms

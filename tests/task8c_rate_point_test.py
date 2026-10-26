@@ -5403,6 +5403,129 @@ class Task5FullHostEntryTest(unittest.TestCase):
 
 
 class DirectComputeRatePointTests(unittest.TestCase):
+    def test_copy_compaction_classifies_nonobject_json_and_retains_originals(self):
+        plan=self.plan(unpack_copy_mode="non-temporal")
+        final=self.worker_result(plan)
+        total=plan.group_count*plan.nant*plan.payload_bytes
+        final["payload_copy"]={"requested_mode":"non-temporal","effective_mode":"non-temporal",
+            "nt_bytes":total,"cached_bytes":0,"store_fence_count":1}
+        ready={"payload_copy":dict(final["payload_copy"],nt_bytes=0,cached_bytes=0,store_fence_count=0)}
+        for target in ("ready","final","storage"):
+            for invalid in (None,[]):
+                with self.subTest(target=target,invalid=invalid),tempfile.TemporaryDirectory() as directory:
+                    root=pathlib.Path(directory); run=root/"measured-01"; qths=run/"qths"; qths.mkdir(parents=True)
+                    (run/"manifest.json").write_text(json.dumps({"plan":plan.as_dict()}))
+                    malformed_final=json.loads(json.dumps(final))
+                    if target=="storage": malformed_final["storage"]=invalid
+                    originals={
+                        "worker.ready":json.dumps(invalid if target=="ready" else ready),
+                        "worker-result.json":json.dumps(invalid if target=="final" else malformed_final),
+                        "worker-argv.json":json.dumps(["worker","--copy-mode","non-temporal"]),
+                    }
+                    for name,raw in originals.items(): (qths/name).write_text(raw)
+                    compact=MODULE.compact_suite_run(root,"measured-01",{"TEST_RESULT":"PASS"})
+                    self.assertEqual(compact["TEST_RESULT"],"HARNESS_FAIL")
+                    self.assertEqual(compact["failure"]["stage"],"ARTIFACT_COMPACTION")
+                    artifacts={item["source"]:item for item in compact["payload_copy_artifacts"]}
+                    for name,raw in originals.items():
+                        artifact=artifacts["qths/"+name]
+                        self.assertEqual(artifact["raw_content"],raw)
+                        self.assertEqual(artifact["sha256"],hashlib.sha256(raw.encode()).hexdigest())
+                    saved=json.loads((root/"runs/measured-01.json").read_text())
+                    self.assertEqual(saved["TEST_RESULT"],"HARNESS_FAIL")
+                    self.assertEqual(saved["payload_copy_artifacts"],compact["payload_copy_artifacts"])
+
+    def test_copy_compaction_preserves_and_requires_ready_argv_final_chain(self):
+        plan=self.plan(unpack_copy_mode="non-temporal")
+        value=self.worker_result(plan)
+        total=plan.group_count*plan.nant*plan.payload_bytes
+        value["payload_copy"]={"requested_mode":"non-temporal","effective_mode":"non-temporal",
+            "nt_bytes":total,"cached_bytes":0,"store_fence_count":1}
+        for missing in (None,"worker.ready","worker-argv.json","worker-result.json","all-cached","wrong-argv","wrong-ready"):
+            with self.subTest(missing=missing),tempfile.TemporaryDirectory() as directory:
+                root=pathlib.Path(directory); run=root/"measured-01"; qths=run/"qths"; qths.mkdir(parents=True)
+                (run/"manifest.json").write_text(json.dumps({"plan":plan.as_dict()}))
+                ready={"payload_copy":dict(value["payload_copy"],nt_bytes=0,cached_bytes=0,store_fence_count=0)}
+                for name,content in (("worker.ready",ready),("worker-argv.json",["worker","--copy-mode","non-temporal"]),
+                                     ("worker-result.json",value)):
+                    if name!=missing: (qths/name).write_text(json.dumps(content))
+                if missing=="all-cached":
+                    changed=json.loads(json.dumps(value)); changed["payload_copy"].update(nt_bytes=0,cached_bytes=total,store_fence_count=0)
+                    (qths/"worker-result.json").write_text(json.dumps(changed))
+                if missing=="wrong-argv": (qths/"worker-argv.json").write_text(json.dumps(["worker","--copy-mode","memcpy"]))
+                if missing=="wrong-ready":
+                    ready["payload_copy"]["effective_mode"]="memcpy"
+                    (qths/"worker.ready").write_text(json.dumps(ready))
+                compact=MODULE.compact_suite_run(root,"measured-01",{"TEST_RESULT":"PASS"})
+                self.assertEqual(compact["TEST_RESULT"],"PASS" if missing is None else "HARNESS_FAIL")
+                if missing is None:
+                    self.assertEqual(len(compact["payload_copy_artifacts"]),3)
+
+    def test_variable_payload_copy_evidence_allows_cached_edges_and_tiny_no_fence(self):
+        for size,nt,cached,fences in ((72,64,8,1),(8,0,8,0)):
+            MODULE._validate_payload_copy({"requested_mode":"non-temporal","effective_mode":"non-temporal",
+                "nt_bytes":nt,"cached_bytes":cached,"store_fence_count":fences},"non-temporal",size,size)
+
+    def test_copy_mode_default_scope_and_launch(self):
+        self.assertEqual(MODULE.RateRequest(1,1).unpack_copy_mode, "memcpy")
+        with self.assertRaisesRegex(ValueError, "non-temporal"):
+            MODULE.RateRequest(1,1,unpack_copy_mode="non-temporal").validate()
+        with self.assertRaises(ValueError):
+            MODULE.RateRequest(1,1,unpack_copy_mode="typo").validate()
+        plan=self.plan(unpack_copy_mode="non-temporal")
+        MODULE.RateRequest(1,1,pipeline_stage="unpack",compute_consumer="dbnull",
+            unpack_payload_storage="direct-compute-ring",unpack_copy_mode="non-temporal").validate()
+        bundle=MODULE.build_qths_bundle(plan,"/tmp/nt",source_root=str(SCRIPT.parents[1]))
+        argv=json.loads(bundle["worker-argv.json"])
+        self.assertEqual(argv[argv.index("--copy-mode")+1],"non-temporal")
+        self.assertEqual(plan.as_dict()["unpack_copy_mode"],"non-temporal")
+
+    def test_copy_result_requires_typed_closed_bytes_and_matching_mode(self):
+        plan=self.plan(unpack_copy_mode="non-temporal")
+        value=self.worker_result(plan)
+        total=plan.group_count*plan.nant*plan.payload_bytes
+        good={"requested_mode":"non-temporal","effective_mode":"non-temporal",
+              "nt_bytes":total,"cached_bytes":0,"store_fence_count":3}
+        value["payload_copy"]=good
+        statistics=self.parse(plan,json.dumps(value))
+        MODULE._validate_statistics(statistics,plan,"")
+        self.assertEqual(statistics["unpack"]["payload_copy"],good)
+        for field,wrong in (("requested_mode","memcpy"),("effective_mode","memcpy"),
+                            ("nt_bytes",True),("cached_bytes",-1),("store_fence_count",0),
+                            ("nt_bytes",total-1),("nt_bytes",1.0),("store_fence_count",total)):
+            bad=dict(value,payload_copy=dict(good,**{field:wrong}))
+            with self.subTest(field=field,wrong=wrong),self.assertRaises(MODULE.StageError):
+                MODULE._validate_statistics(self.parse(plan,json.dumps(bad)),plan,"")
+        del value["payload_copy"]
+        with self.assertRaises(MODULE.StageError):
+            MODULE._validate_statistics(self.parse(plan,json.dumps(value)),plan,"")
+        # Historical default results remain replayable with unavailable telemetry.
+        legacy=self.parse(self.plan(),json.dumps(self.worker_result(self.plan())))
+        self.assertIsNone(legacy["unpack"]["payload_copy"])
+
+    def test_copy_ready_rejects_missing_stale_and_nonzero_initial_evidence(self):
+        plan=self.plan(unpack_copy_mode="non-temporal")
+        bundle=MODULE.build_qths_bundle(plan,"/tmp/nt-ready",source_root=str(SCRIPT.parents[1]))
+        with tempfile.TemporaryDirectory() as directory:
+            root=pathlib.Path(directory)
+            validator=root/"validate.py"; validator.write_text(bundle["validate_worker_ready.py"])
+            path=root/"ready.json"
+            ready={"schema_version":1,"pid":123,"config_id":plan.config_id,"geometry_id":plan.geometry_id,
+                "window_bytes":0,"window_groups":2048,"payload_storage":"direct-compute-ring",
+                "storage":{"private_payload_bytes":0},"payload_copy":{
+                "requested_mode":"non-temporal","effective_mode":"non-temporal","nt_bytes":0,
+                "cached_bytes":0,"store_fence_count":0}}
+            argv=[sys.executable,str(validator),str(path),plan.config_id,plan.geometry_id,
+                  "0","direct-compute-ring","2048","non-temporal"]
+            for mutation in (None,"absent","effective_mode","nt_bytes"):
+                value=json.loads(json.dumps(ready))
+                if mutation=="absent": del value["payload_copy"]
+                elif mutation=="effective_mode": value["payload_copy"][mutation]="memcpy"
+                elif mutation=="nt_bytes": value["payload_copy"][mutation]=True
+                path.write_text(json.dumps(value))
+                result=subprocess.run(argv,capture_output=True,text=True)
+                self.assertEqual(result.returncode==0,mutation is None,result.stderr)
+
     def plan(self, **changes):
         return dataclasses.replace(
             make_plan(compute_consumer="dbnull", pipeline_stage="unpack",
@@ -5476,10 +5599,12 @@ class DirectComputeRatePointTests(unittest.TestCase):
                 "--aggregate-gbps", "30.2505", "--duration-seconds", "60",
                 "--receiver-host", "qths2", "--pipeline-stage", "unpack",
                 "--compute-consumer", "dbnull", "--unpack-payload-storage", "direct-compute-ring",
+                "--unpack-copy-mode", "non-temporal",
                 "--warmup-runs", "0", "--measured-runs", "3", "--dry-run",
             ])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(stdout.getvalue())["unpack_payload_storage"], "direct-compute-ring")
+        self.assertEqual(json.loads(stdout.getvalue())["unpack_copy_mode"], "non-temporal")
 
     def test_compile_direct48_preserves_a469_window33_horizon416(self):
         request = MODULE.RateRequest(30.2505, 60.0, pipeline_stage="unpack",
