@@ -91,6 +91,9 @@ target_link_libraries(rdma_module_vdif_unpack PUBLIC
     rdma_pipeline_core
     Threads::Threads)
 
+add_executable(unpack_copy_benchmark tools/unpack_copy_benchmark.cpp)
+target_link_libraries(unpack_copy_benchmark PRIVATE rdma_module_vdif_unpack)
+
 add_library(rdma_observation_compiler STATIC
     src/config/gpu_pipeline_budget.cpp
     src/config/observation_artifacts.cpp)
@@ -273,6 +276,8 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 QUIET COMPONENTS Interpreter)
+    add_test(NAME unpack_copy_benchmark_selftest
+        COMMAND unpack_copy_benchmark --selftest)
     add_executable(rdma_receive_policy_test tests/rdma_receive_policy_test.cpp)
     target_link_libraries(rdma_receive_policy_test PRIVATE rdma_receive_policy)
     add_executable(gpu_pressure_plan_test tests/gpu_pressure_plan_test.cpp)
@@ -482,6 +487,9 @@ if(BUILD_TESTING)
         COMMAND packet_format_config_test
                 ${CMAKE_CURRENT_SOURCE_DIR}/config/packet_formats/frontend.example-v1.json)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME unpack_copy_benchmark_test
+            COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/unpack_copy_benchmark_test.py -v)
         foreach(multiserver_suite model deployment weights bundle store controller transport
                 ownership processes host pipeline_runtime disconnect_probe ipc_layout acceptance)
             add_test(

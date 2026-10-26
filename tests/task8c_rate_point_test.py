@@ -965,12 +965,13 @@ class Task8cRatePointTest(unittest.TestCase):
                         "from_artifact_directory",
                         side_effect=[bootstrap, final],
                     ):
-                MODULE.compile_rate_plan(
+                compiled = MODULE.compile_rate_plan(
                     MODULE.RateRequest(
                         0.1,
                         10.0,
                         compute_consumer="dbnull",
                         pipeline_stage="unpack",
+                        unpack_timing_diagnostics=True,
                     ),
                     template,
                     pathlib.Path("/tmp/compiler"),
@@ -978,6 +979,7 @@ class Task8cRatePointTest(unittest.TestCase):
                     compiler_executor=object(),
                 )
 
+            self.assertTrue(compiled.unpack_timing_diagnostics)
             rendered = json.loads((root / "run" / "observation.json").read_text())
             self.assertEqual(rendered["processing"]["modules"], [])
 
@@ -2220,6 +2222,76 @@ class Task8cRatePointTest(unittest.TestCase):
         self.assertTrue(
             diagnostic_plan.as_dict()["unpack_missing_per_second"]
         )
+
+    def test_unpack_timing_request_is_opt_in_and_only_for_unpack_stages(self):
+        self.assertFalse(MODULE.RateRequest(1.0, 1.0).unpack_timing_diagnostics)
+        parser = MODULE._build_parser()
+        common = ["--aggregate-gbps", "1", "--pipeline-stage", "unpack",
+                  "--compute-consumer", "dbnull", "--dry-run"]
+        self.assertFalse(parser.parse_args(common).unpack_timing_diagnostics)
+        self.assertTrue(parser.parse_args(
+            common + ["--unpack-timing-diagnostics", "--unpack-missing-per-second"]
+        ).unpack_timing_diagnostics)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(MODULE.main(common + ["--unpack-timing-diagnostics"]), 0)
+        self.assertIs(json.loads(stdout.getvalue())["unpack_timing_diagnostics"], True)
+        for stage in ("unpack", "full"):
+            request = MODULE.RateRequest(1.0, 1.0, pipeline_stage=stage,
+                                         compute_consumer="dbnull",
+                                         unpack_timing_diagnostics=True)
+            request.validate()
+        for stage in ("receive", "gpu"):
+            with self.assertRaisesRegex(ValueError, "unpack_timing_diagnostics"):
+                MODULE.RateRequest(1.0, 1.0, pipeline_stage=stage,
+                                   compute_consumer="dbnull",
+                                   unpack_timing_diagnostics=True).validate()
+
+    def test_unpack_timing_launch_matches_argv_ledger_and_combines_selectors(self):
+        base = make_plan(1.0, 1.0, pipeline_stage="unpack",
+                         compute_consumer="dbnull")
+        for timing in (False, True):
+            for missing in (False, True):
+                plan = dataclasses.replace(base, unpack_timing_diagnostics=timing,
+                                           unpack_missing_per_second=missing)
+                bundle = MODULE.build_qths_bundle(plan, "/tmp/timing-flags")
+                ledger = json.loads(bundle["worker-argv.json"])
+                self.assertEqual(ledger.count("timing"), int(timing))
+                self.assertEqual(ledger.count("missing-per-second"), int(missing))
+                self.assertEqual(bundle["start.sh"].count("--diagnostics timing"),
+                                 int(timing))
+                self.assertEqual(plan.as_dict()["unpack_timing_diagnostics"], timing)
+
+    def test_timing_parser_rejects_absent_disabled_malformed_or_duplicate(self):
+        self.assertEqual(MODULE._parse_unpack_timing_diagnostics("old log", False),
+                         {"enabled": False, "available": False})
+        for log in ("old log", 'VDIF unpack timing diagnostics: {"enabled":false}',
+                    'VDIF unpack timing diagnostics: {broken}',
+                    'VDIF unpack timing diagnostics: {"enabled":true,"available":true}'):
+            with self.assertRaises(MODULE.StageError):
+                MODULE._parse_unpack_timing_diagnostics(log, True)
+        timing = {
+            "enabled": True, "available": True,
+            **{name: {"samples": 1, "total_ns": 20, "max_ns": 20}
+               for name in ("worker_parse", "worker_copy", "parse_workers",
+                            "copy_workers", "prepare_missing", "lease_wait",
+                            "writer_copy", "writer_commit")},
+            "worker_copy_bytes": 120, "prepare_missing_zero_calls": 3,
+            "prepare_missing_zero_bytes": 120, "writer_copy_bytes": 240,
+            "workers": [{"index": 0, "cpu": 16,
+                         "parse": {"samples": 1, "total_ns": 20, "max_ns": 20},
+                         "copy": {"samples": 1, "total_ns": 20, "max_ns": 20},
+                         "copy_bytes": 120}],
+        }
+        log = "[INFO] VDIF unpack timing diagnostics: " + json.dumps(timing) + "\n"
+        self.assertEqual(MODULE._parse_unpack_timing_diagnostics(log, True), timing)
+        with self.assertRaises(MODULE.StageError):
+            MODULE._parse_unpack_timing_diagnostics(log + log, True)
+        for bad in (True, -1, "20", 21):
+            malformed = json.loads(json.dumps(timing))
+            malformed["worker_copy"]["max_ns"] = bad
+            with self.assertRaises(MODULE.StageError):
+                MODULE._parse_unpack_timing_diagnostics(
+                    "VDIF unpack timing diagnostics: " + json.dumps(malformed), True)
 
     def test_unpack_start_delay_adds_worker_pre_timeline_policy(self):
         plan = dataclasses.replace(
@@ -4046,6 +4118,12 @@ class Task8cRatePointTest(unittest.TestCase):
         self.assertEqual(statistics["unpack"]["station"][0]["station"], 101)
         self.assertEqual(statistics["compute"]["sample_hex"], "65667071")
         self.assertEqual(statistics["unpack"]["payload_copy_bytes"], 1240350720)
+        self.assertEqual(statistics["unpack"]["timing_diagnostics"],
+                         {"enabled": False, "available": False})
+        with self.assertRaisesRegex(MODULE.StageError, "COLLECTING"):
+            MODULE.parse_qths_statistics(receiver, worker, compute,
+                                         expect_pipeline_worker=False,
+                                         expect_timing_diagnostics=True)
         self.assertEqual(statistics["unpack"]["writer_queue_high_watermark"], 7)
         self.assertEqual(statistics["unpack"]["writer_queue_capacity"], 33)
         self.assertEqual(statistics["unpack"]["raw_block_service_ns_p95"], 9000000)
@@ -4997,6 +5075,327 @@ class Task8cRatePointTest(unittest.TestCase):
         self.assertEqual(saved["TEST_RESULT"], "PASS")
         self.assertEqual(saved["cleanup"]["CLEANUP_RESULT"], "FAIL")
         self.assertIn("cleanup transport disconnected", saved["cleanup"]["errors"][0])
+
+
+class Task5FullHostEntryTest(unittest.TestCase):
+    """Regressions for the separate-host paper-profile test entry only."""
+
+    def qths2_plan(self):
+        plan = make_plan(30.2505, 60.0, compute_consumer="dbnull")
+        source = plan.source
+        source["receiver"].update(
+            destination_ip="174.0.1.112", destination_mac="98:03:9b:aa:96:68"
+        )
+        resolved = dict(plan.resolved_plan, source_json=json.dumps(source))
+        return dataclasses.replace(plan, resolved_plan=resolved, receiver_host="qths2")
+
+    def test_qths2_routes_compiler_transfers_and_cleanup_to_actual_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            config = root / "observation.json"
+            config.write_text("{}")
+            transport = RecordingTransport()
+            backend = MODULE.SshBackend(
+                transport=transport, known_hosts=root / "known-hosts",
+                receiver_host="qths2", start_lead_seconds=120,
+                runtime_library_path="/usr/local/cuda-12.8/lib64:/home/user/psrdada/lib",
+            )
+            compiler = backend.observation_compiler(pathlib.Path("/exact/compiler"), root)
+            compiler(config, None, 30.2505)
+            compiler.close()
+            commands = [call[2] for call in transport.calls]
+            compiler_command = next(argv for argv in commands if "--config" in argv)
+            self.assertEqual(compiler_command[compiler_command.index("--") + 1:][:3], [
+                "env", "LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64:/home/user/psrdada/lib",
+                "/exact/compiler",
+            ])
+            run_dir = root / "suite" / "measured-01"
+            run_dir.mkdir(parents=True)
+            plan = self.qths2_plan()
+            preparation = backend.prepare(plan, run_dir)
+            evidence = backend.prepare_configs(plan, run_dir, preparation)
+            backend._rings_acquired = ["00d2", "00d4", "00d6"]
+            backend._capability_added = True
+            cleanup = backend.cleanup(MODULE.RunResources(), run_dir)
+            commands = [call[2] for call in transport.calls]
+            self.assertEqual(preparation["start_utc"], "2030-01-01-00:02:00")
+            self.assertEqual(cleanup["CLEANUP_RESULT"], "PASS")
+            self.assertTrue(any("qths2" in argv and "cleanup.sh" in " ".join(argv)
+                                for argv in commands))
+            self.assertFalse(any("qths1" in " ".join(argv) for argv in commands))
+            self.assertIn("qths2:rdma2dada", evidence["binary_sha"])
+            self.assertIn("qths2:ethtool", evidence["binary_sha"])
+            self.assertFalse(any(key.startswith("qths1:") for key in evidence["binary_sha"]))
+            self.assertIn("qths2:start.sh", evidence["config_sha"])
+            manifest = MODULE.RatePointController(backend, root)._manifest(plan)
+            self.assertEqual(manifest["hosts"], ["HF", "qths2", "qtpulsar1", "qtpulsar2"])
+            process_dir = run_dir / "qths"
+            process_dir.mkdir()
+            (process_dir / "worker.process.json").write_text(json.dumps({"pid": 123}))
+            manifest["config"] = evidence
+            processes = MODULE._compact_processes(run_dir, manifest)
+            worker = next(item for item in processes if item["role"] == "vdif_unpack_worker")
+            self.assertEqual(worker["host"], "qths2")
+            self.assertEqual(worker["binary_sha256"], "abc123")
+
+    def test_qths2_cleanup_failure_is_independent_of_original_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            backend = MODULE.SshBackend(
+                transport=CleanupFailureTransport(), receiver_host="qths2"
+            )
+            backend.remote_run_dir = "/tmp/task8c-qths2-cleanup-failure"
+            backend._rings_acquired = ["00d2"]
+            cleanup = backend.cleanup(MODULE.RunResources(), root)
+        self.assertEqual(cleanup["CLEANUP_RESULT"], "FAIL")
+        self.assertTrue(any("ring 00d4 still exists" in error for error in cleanup["errors"]))
+
+    def test_full_paper_geometry_and_host_experiment_are_preserved(self):
+        import generate_gpu_pressure_fixture as fixture
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            source = fixture.build_config(SCRIPT.parents[1], "/restored/weights.npy", "power", "59.99616")
+            source["receiver"].update(destination_ip="174.0.1.112", destination_mac="98:03:9b:aa:96:68")
+            source["blocks"]["window_blocks"] = 33
+            template = root / "observation.json"
+            template.write_text(json.dumps(source))
+            profile_path = SCRIPT.parents[1] / "config/testing/profiles/qths1-unpack-30p2505gbps-60s-a469-v1.json"
+            profile = MODULE.task8c_profiles.load_profile(profile_path)
+            request = MODULE.task8c_profiles.apply_profile(MODULE.RateRequest(
+                30.2505, 60.0, compute_consumer="dbnull", gpu_worker_cpu=21,
+                receiver_host="qths2", experiment_name="paper-qths2-current-binary",
+                baseline_profile_path=str(profile_path), start_lead_seconds=120,
+            ), profile)
+            plan = self.qths2_plan()
+            derived = dict(plan.resolved_plan["resolved"], expected_groups=117180,
+                           raw_block_bytes=50336832, compute_block_bytes=49946624,
+                           output_block_bytes=582400, records_per_block=12194,
+                           window_payload_bytes=1648238592)
+            rings = dict(plan.ring_plan["rings"])
+            for name, size, count in (("raw", 50336832, 16), ("compute", 49946624, 8), ("output", 582400, 8)):
+                rings[name] = dict(rings[name], block_bytes=size, blocks=count)
+            plan = dataclasses.replace(plan, group_count=117180, records_per_block=12194,
+                resolved_plan=dict(plan.resolved_plan, resolved=derived, source_json=json.dumps(source)),
+                ring_plan=dict(plan.ring_plan, rings=rings))
+            with mock.patch.object(MODULE, "_run_observation_compiler"), mock.patch.object(
+                MODULE.RatePlan, "from_artifact_directory", return_value=plan
+            ):
+                compiled = MODULE.compile_rate_plan(request, template, pathlib.Path("/compiler"), root / "run", object())
+            rendered = json.loads((root / "run/observation.json").read_text())
+            senders = [MODULE.build_sender_config(compiled, spec.station_ids, spec.source_ip, spec.source_port,
+                        "2030-01-01-00:02:00") for spec in MODULE.sender_specs_for_plan(compiled, "paper")]
+            bundle = MODULE.build_qths_bundle(compiled, str(root / "remote"))
+            for name in ("prepare.sh", "start.sh", "finish.sh", "cleanup.sh"):
+                script = root / name
+                script.write_text(bundle[name])
+                subprocess.run(["bash", "-n", str(script)], check=True)
+        self.assertEqual(compiled.group_count, 117180)
+        self.assertEqual(compiled.preparation_groups, 1953)
+        self.assertEqual(compiled.packets_per_second, 1953)
+        self.assertEqual(compiled.reorder_horizon_groups, 416)
+        self.assertEqual(rendered["blocks"]["window_blocks"], 33)
+        self.assertEqual(rendered["observation"]["duration_seconds"], "59.99616")
+        self.assertEqual(rendered["processing"], source["processing"])
+        self.assertEqual([len(sender["station"]["station_ids"]) for sender in senders], [235, 234])
+        self.assertEqual([sender["source"]["port"] for sender in senders], [45871, 55871])
+        self.assertEqual([sender["time"]["group_count"] for sender in senders], [119133, 119133])
+        self.assertTrue(all(sender["destination"]["ip"] == "174.0.1.112" for sender in senders))
+        self.assertEqual(compiled.profile_evidence["status"], "EXPERIMENT")
+        self.assertEqual(compiled.profile_evidence["differences"], [
+            {"field": "target_host", "baseline": "qths1", "effective": "qths2"}
+        ])
+
+    def test_qths2_endpoint_mismatch_rejected_before_remote_resources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transport = RecordingTransport()
+            backend = MODULE.SshBackend(transport=transport, receiver_host="qths2")
+            with self.assertRaisesRegex(ValueError, "endpoint.*qths2"):
+                backend.prepare(make_plan(), pathlib.Path(directory))
+            self.assertEqual(transport.calls, [])
+
+    def test_expired_qths2_start_refreshes_by_120_seconds_without_sleep(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            backend = MODULE.SshBackend(
+                transport=ExpiringStartTransport(), receiver_host="qths2",
+                start_lead_seconds=120, known_hosts=root / "known-hosts",
+            )
+            backend.local_run_dir = root
+            backend.remote_run_dir = "/tmp/task8c-qths2-refresh"
+            backend.preparation = {"start_utc": "2030-01-01-00:02:00"}
+            with mock.patch.object(MODULE.time, "sleep", side_effect=AssertionError("no extra lead sleep")):
+                backend.start_senders(self.qths2_plan(), root)
+            sender = json.loads((root / "bundle/sender101.json").read_text())
+        self.assertEqual(sender["time"]["start_utc"], "2030-01-01-00:04:50")
+        self.assertEqual(sender["destination"]["ip"], "174.0.1.112")
+
+    def test_qths2_profile_requires_named_host_experiment(self):
+        common = [
+            "--aggregate-gbps", "30.2505", "--duration-seconds", "60",
+            "--compute-consumer", "dbnull", "--pipeline-stage", "full",
+            "--gpu-worker-cpu", "21", "--receiver-host", "qths2",
+            "--start-lead-seconds", "120", "--baseline-profile",
+            str(SCRIPT.parents[1] / "config/testing/profiles/qths1-unpack-30p2505gbps-60s-a469-v1.json"),
+            "--dry-run",
+        ]
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(MODULE.main(common), 2)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(MODULE.main(common + ["--experiment-name", "paper-qths2-current-binary"]), 0)
+        request = json.loads(output.getvalue())
+        self.assertEqual(request["receiver_host"], "qths2")
+        self.assertEqual(request["start_lead_seconds"], 120)
+        self.assertEqual(request["unpack_start_delay_seconds"], 1)
+
+    def test_runtime_library_path_reaches_actual_wrapper_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            bundle = MODULE.build_qths_bundle(make_plan(), str(root))
+            (root / "prepare.sh").write_text(bundle["prepare.sh"])
+            (root / "supervise.py").write_text(
+                "import os,pathlib,sys\n"
+                "pathlib.Path(sys.argv[1]+'.env').write_text(os.environ.get('LD_LIBRARY_PATH',''))\n"
+            )
+            backend = MODULE.SshBackend(runtime_library_path="/cuda/lib64:/psrdada/lib")
+            backend.local_run_dir = root
+            backend.remote_run_dir = str(root)
+            backend._write_bundle(make_plan(), "2030-01-01-00:02:00")
+            script = (root / "bundle/qths/prepare.sh").read_text()
+            (root / "prepare.sh").write_text(script)
+            subprocess.run(["bash", str(root / "prepare.sh")], capture_output=True, check=False)
+            self.assertEqual((root / "raw-ring.exit.env").read_text(), "/cuda/lib64:/psrdada/lib")
+
+    def test_zero_warmup_runs_exactly_three_measurements_without_suite_sleep(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            MODULE.time, "sleep", side_effect=AssertionError("no extra suite sleep")
+        ):
+            summary = MODULE.run_rate_sequence(
+                make_plan(), FakeBackend, pathlib.Path(directory), 0, 3, "paper-profile"
+            )
+        self.assertEqual([run["run_id"] for run in summary["runs"]],
+                         ["measured-01", "measured-02", "measured-03"])
+
+    def test_selected_host_failure_stops_remaining_repetitions_after_cleanup(self):
+        class FailedTransport(RecordingTransport):
+            def run(self, argv, stage, check=True):
+                if stage == "PIPELINE_READY" and any("start.sh" in item for item in argv):
+                    self.calls.append(("run", stage, list(argv)))
+                    raise MODULE.StageError(stage, argv, 23, "", "first failure")
+                return super().run(argv, stage, check)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            transport = FailedTransport()
+            summary = MODULE.run_rate_sequence(
+                self.qths2_plan(), lambda: MODULE.SshBackend(
+                    transport=transport, receiver_host="qths2", known_hosts=root / "known-hosts"
+                ), root, 0, 3, "failure"
+            )
+            result = json.loads((root / "failure/runs/measured-01.json").read_text())
+        self.assertEqual(len(summary["runs"]), 1)
+        self.assertEqual(summary["TEST_RESULT"], "PRODUCT_FAIL")
+        self.assertEqual(result["cleanup"]["CLEANUP_RESULT"], "PASS")
+        self.assertEqual(result["failure"]["stderr"], "first failure")
+        self.assertTrue(any("qths2" in call[2] and "cleanup.sh" in " ".join(call[2])
+                            for call in transport.calls))
+
+    def test_partial_qths2_prepare_runs_scoped_cleanup_without_claiming_candidate_keys(self):
+        class PartialPrepareTransport(RecordingTransport):
+            def run(self, argv, stage, check=True):
+                if stage == "RINGS_READY" and any("prepare.sh" in item for item in argv):
+                    self.calls.append(("run", stage, list(argv)))
+                    raise MODULE.StageError(stage, argv, 23, "raw owner started", "output allocation failed")
+                return super().run(argv, stage, check)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            transport = PartialPrepareTransport()
+            summary = MODULE.run_rate_sequence(self.qths2_plan(), lambda: MODULE.SshBackend(
+                transport=transport, receiver_host="qths2", known_hosts=root / "known-hosts"
+            ), root, 0, 3, "partial-prepare")
+            result = json.loads((root / "partial-prepare/runs/measured-01.json").read_text())
+        cleanup_commands = [call[2] for call in transport.calls if call[1] == "CLEANUP"]
+        self.assertEqual(len(summary["runs"]), 1)
+        self.assertEqual(result["TEST_RESULT"], "ENV_BLOCKED")
+        self.assertEqual(result["cleanup"]["CLEANUP_RESULT"], "PASS")
+        self.assertEqual(result["cleanup"]["rings_destroyed"], [])
+        self.assertTrue(any("qths2" in argv and any(item.endswith("/cleanup.sh") for item in argv)
+                            for argv in cleanup_commands))
+        self.assertFalse(any("qths1" in " ".join(argv) for argv in cleanup_commands))
+
+    def test_failed_partial_prepare_cleanup_retains_ownership_directory_and_stops(self):
+        class FailedPartialCleanupTransport(RecordingTransport):
+            def run(self, argv, stage, check=True):
+                if "StrictHostKeyChecking=accept-new" in argv:
+                    host_file = next(item.split("=", 1)[1] for item in argv
+                                     if item.startswith("UserKnownHostsFile="))
+                    pathlib.Path(host_file).write_text("fixture-host-key\n")
+                if stage == "RINGS_READY" and any(item.endswith("/prepare.sh") for item in argv):
+                    self.calls.append(("run", stage, list(argv)))
+                    raise MODULE.StageError(stage, argv, 23, "raw owner started", "output allocation failed")
+                if stage == "CLEANUP" and any(item.endswith("/cleanup.sh") for item in argv):
+                    self.calls.append(("run", stage, list(argv)))
+                    return MODULE.subprocess.CompletedProcess(argv, 24, "", "owned raw ring remains")
+                return super().run(argv, stage, check)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            transport = FailedPartialCleanupTransport()
+            backends = []
+            def backend_factory():
+                backend = MODULE.SshBackend(transport=transport, receiver_host="qths2",
+                                            known_hosts=root / "known-hosts")
+                backends.append(backend)
+                return backend
+            summary = MODULE.run_rate_sequence(self.qths2_plan(), backend_factory, root, 0, 3, "partial-failed")
+            result = json.loads((root / "partial-failed/runs/measured-01.json").read_text())
+            self.assertTrue(backends[0].known_hosts.exists())
+        cleanup_commands = [call[2] for call in transport.calls if call[1] == "CLEANUP"]
+        self.assertEqual(len(summary["runs"]), 1)
+        self.assertEqual(result["TEST_RESULT"], "ENV_BLOCKED")
+        self.assertEqual(result["cleanup"]["CLEANUP_RESULT"], "FAIL")
+        self.assertEqual(result["cleanup"]["rings_destroyed"], [])
+        self.assertFalse(result["cleanup"]["capability_removed"])
+        self.assertEqual(result["cleanup"]["retained_remote_run_dir"], backends[0].remote_run_dir)
+        self.assertTrue(any("owned raw ring remains" in error for error in result["cleanup"]["errors"]))
+        self.assertFalse(any("rm" in argv and "-rf" in argv for argv in cleanup_commands))
+
+    def test_failed_allocator_marker_never_deletes_foreign_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            allocator = root / "fake-dada-db"
+            allocator.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = -d ]; then printf '%s\\n' \"$3\" >> \"$(dirname \"$0\")/destroyed\"; exit 0; fi\n"
+                "if [ \"$2\" = 00d6 ]; then echo 'foreign output key already exists' >&2; exit 19; fi\n"
+                "exec /bin/sleep 30\n"
+            )
+            allocator.chmod(0o755)
+            bundle = MODULE.build_qths_bundle(make_plan(), str(root), dada_db_path=str(allocator))
+            (root / "prepare.sh").write_text(bundle["prepare.sh"])
+            (root / "cleanup.sh").write_text(bundle["cleanup.sh"])
+            (root / "supervise.py").write_text(
+                "import os,sys\nos.execv(sys.argv[2], sys.argv[2:])\n"
+            )
+            try:
+                prepared = subprocess.run(["bash", str(root / "prepare.sh")], text=True,
+                                          capture_output=True, timeout=5, check=False)
+                self.assertNotEqual(prepared.returncode, 0)
+                self.assertTrue((root / "raw-ring.created").exists())
+                self.assertTrue((root / "compute-ring.created").exists())
+                self.assertFalse((root / "output-ring.created").exists())
+                self.assertTrue((root / "output-ring.attempted").exists())
+                cleaned = subprocess.run(["bash", str(root / "cleanup.sh")], text=True,
+                                         capture_output=True, timeout=5, check=False)
+                self.assertNotEqual(cleaned.returncode, 0)
+                self.assertIn("ownership is uncertain", cleaned.stderr)
+                self.assertEqual((root / "destroyed").read_text().splitlines(), ["00d2", "00d4"])
+                self.assertTrue((root / "output-ring.attempted").exists())
+            finally:
+                for name in ("raw", "compute", "output"):
+                    path = root / (name + "-ring.pid")
+                    if path.exists():
+                        try:
+                            os.kill(int(path.read_text()), 15)
+                        except ProcessLookupError:
+                            pass
 
 
 if __name__ == "__main__":

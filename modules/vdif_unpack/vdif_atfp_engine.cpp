@@ -28,6 +28,16 @@ bool Fail(const std::string& message, std::string* error) {
     return false;
 }
 
+void RecordTiming(AtfpTimingAggregate* aggregate,
+                  std::chrono::steady_clock::time_point begin) {
+    const std::uint64_t ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - begin).count());
+    ++aggregate->samples;
+    aggregate->total_ns += ns;
+    aggregate->max_ns = std::max(aggregate->max_ns, ns);
+}
+
 bool CheckedMultiply(std::uint64_t left, std::uint64_t right,
                      std::uint64_t* result) {
     if (!result ||
@@ -78,6 +88,11 @@ struct VdifAtfpUnpackEngine::Impl {
     std::vector<ParsedRecordDescriptor> parsed_records;
     std::vector<int> thread_cpus;
     std::vector<std::thread> workers;
+    struct WorkerTiming {
+        AtfpTimingAggregate elapsed;
+        std::uint64_t copy_bytes;
+    };
+    std::vector<WorkerTiming> worker_timing;
     std::size_t worker_count;
     std::mutex worker_mutex;
     std::condition_variable worker_start;
@@ -142,6 +157,27 @@ struct VdifAtfpUnpackEngine::Impl {
             raw_block_service_latency.quantization_ns();
     }
 
+    // Called only at a coordinator-owned quiescent snapshot boundary, after
+    // RunWorkers has completed. Also preserves partial evidence on failure.
+    void UpdateWorkerTimingStatistics() {
+        if (!statistics.timing_diagnostics_enabled) return;
+        statistics.worker_parse = AtfpTimingAggregate();
+        statistics.worker_copy = AtfpTimingAggregate();
+        statistics.worker_copy_bytes = 0U;
+        for (std::size_t index = 0; index < statistics.workers.size(); ++index) {
+            const VdifAtfpWorkerTiming& worker = statistics.workers[index];
+            statistics.worker_parse.samples += worker.parse.samples;
+            statistics.worker_parse.total_ns += worker.parse.total_ns;
+            statistics.worker_parse.max_ns = std::max(
+                statistics.worker_parse.max_ns, worker.parse.max_ns);
+            statistics.worker_copy.samples += worker.copy.samples;
+            statistics.worker_copy.total_ns += worker.copy.total_ns;
+            statistics.worker_copy.max_ns = std::max(
+                statistics.worker_copy.max_ns, worker.copy.max_ns);
+            statistics.worker_copy_bytes += worker.copy_bytes;
+        }
+    }
+
     ~Impl() { StopWorkers(); }
 
     bool BindCurrentThread(int cpu) {
@@ -187,8 +223,19 @@ struct VdifAtfpUnpackEngine::Impl {
                 record_count * worker_index / worker_count;
             const std::uint64_t last =
                 record_count * (worker_index + 1U) / worker_count;
-            if (phase == kWorkerParse) ParseRange(data, first, last);
-            if (phase == kWorkerCopy) CopyRange(data, first, last);
+            if (statistics.timing_diagnostics_enabled && first != last) {
+                WorkerTiming& timing = worker_timing[worker_index];
+                timing = WorkerTiming();
+                const std::chrono::steady_clock::time_point begin =
+                    std::chrono::steady_clock::now();
+                if (phase == kWorkerParse) ParseRange(data, first, last);
+                if (phase == kWorkerCopy)
+                    timing.copy_bytes = CopyRange<true>(data, first, last);
+                RecordTiming(&timing.elapsed, begin);
+            } else {
+                if (phase == kWorkerParse) ParseRange(data, first, last);
+                if (phase == kWorkerCopy) CopyRange<false>(data, first, last);
+            }
             {
                 std::lock_guard<std::mutex> lock(worker_mutex);
                 ++workers_completed;
@@ -234,6 +281,9 @@ struct VdifAtfpUnpackEngine::Impl {
 
     void RunWorkers(WorkerPhase phase, const std::uint8_t* data,
                     std::uint64_t record_count) {
+        std::chrono::steady_clock::time_point begin;
+        if (statistics.timing_diagnostics_enabled)
+            begin = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(worker_mutex);
             worker_phase = phase;
@@ -247,10 +297,43 @@ struct VdifAtfpUnpackEngine::Impl {
         worker_done.wait(lock, [this] {
             return workers_completed == worker_count;
         });
+        if (statistics.timing_diagnostics_enabled) {
+            RecordTiming(phase == kWorkerParse ? &statistics.parse_workers
+                                               : &statistics.copy_workers,
+                         begin);
+            // Workers are behind the completion barrier; no shared hot-loop
+            // counters or additional synchronization are needed.
+            for (std::size_t index = 0; index < worker_count; ++index) {
+                if (record_count * index / worker_count ==
+                    record_count * (index + 1U) / worker_count) continue;
+                const WorkerTiming& timing = worker_timing[index];
+                VdifAtfpWorkerTiming& worker = statistics.workers[index];
+                AtfpTimingAggregate& aggregate = phase == kWorkerParse
+                    ? worker.parse : worker.copy;
+                aggregate.samples += timing.elapsed.samples;
+                aggregate.total_ns += timing.elapsed.total_ns;
+                aggregate.max_ns = std::max(aggregate.max_ns,
+                                            timing.elapsed.max_ns);
+                if (phase == kWorkerCopy)
+                    worker.copy_bytes += timing.copy_bytes;
+            }
+        }
     }
 
     void WaitSlotWritable(std::uint64_t slot) {
         std::unique_lock<std::mutex> lock(lease_mutex);
+        if (statistics.timing_diagnostics_enabled &&
+            slot_leases[static_cast<std::size_t>(slot)] != 0U) {
+            // Start after mutex acquisition, and only if the lease actually
+            // blocks. Includes condition-variable wake/reacquire latency.
+            const std::chrono::steady_clock::time_point begin =
+                std::chrono::steady_clock::now();
+            lease_released.wait(lock, [this, slot] {
+                return slot_leases[static_cast<std::size_t>(slot)] == 0U;
+            });
+            RecordTiming(&statistics.lease_wait, begin);
+            return;
+        }
         lease_released.wait(lock, [this, slot] {
             return slot_leases[static_cast<std::size_t>(slot)] == 0U;
         });
@@ -311,8 +394,10 @@ struct VdifAtfpUnpackEngine::Impl {
         }
     }
 
-    void CopyRange(const std::uint8_t* data, std::uint64_t first,
-                   std::uint64_t last) {
+    template<bool Timing>
+    std::uint64_t CopyRange(const std::uint8_t* data, std::uint64_t first,
+                           std::uint64_t last) {
+        std::uint64_t bytes = 0U;
         for (std::uint64_t index = first; index < last; ++index) {
             const ParsedRecordDescriptor& parsed =
                 parsed_records[static_cast<std::size_t>(index)];
@@ -322,7 +407,9 @@ struct VdifAtfpUnpackEngine::Impl {
             std::memcpy(Payload(SlotIndex(parsed.ordinal), parsed.antenna),
                         record + pipeline.packet_header_bytes,
                         static_cast<std::size_t>(pipeline.packet_payload_bytes));
+            if (Timing) bytes += pipeline.packet_payload_bytes;
         }
+        return bytes;
     }
 
     std::uint64_t SlotIndex(std::uint64_t ordinal) const {
@@ -382,6 +469,9 @@ struct VdifAtfpUnpackEngine::Impl {
     }
 
     void PrepareMissing(std::uint64_t first, std::uint64_t count) {
+        std::chrono::steady_clock::time_point begin;
+        if (statistics.timing_diagnostics_enabled)
+            begin = std::chrono::steady_clock::now();
         for (std::uint64_t offset = 0; offset < count; ++offset) {
             const std::uint64_t ordinal = first + offset;
             const std::uint64_t slot_index = SlotIndex(ordinal);
@@ -393,9 +483,16 @@ struct VdifAtfpUnpackEngine::Impl {
                     std::memset(Payload(slot_index, antenna), 0,
                     static_cast<std::size_t>(
                                     pipeline.packet_payload_bytes));
+                    if (statistics.timing_diagnostics_enabled) {
+                        ++statistics.prepare_missing_zero_calls;
+                        statistics.prepare_missing_zero_bytes +=
+                            pipeline.packet_payload_bytes;
+                    }
                 }
             }
         }
+        if (statistics.timing_diagnostics_enabled)
+            RecordTiming(&statistics.prepare_missing, begin);
     }
 
     bool CountPublishedGroups(std::uint64_t first, std::uint64_t count,
@@ -671,6 +768,14 @@ bool VdifAtfpUnpackEngine::BeginTransfer(
 bool VdifAtfpUnpackEngine::BeginTransfer(
     const VdifTimeline& timeline, bool collect_missing_per_second,
     bool discard_before_timeline_start, std::string* error) {
+    return BeginTransfer(timeline, collect_missing_per_second,
+                         discard_before_timeline_start, false, error);
+}
+
+bool VdifAtfpUnpackEngine::BeginTransfer(
+    const VdifTimeline& timeline, bool collect_missing_per_second,
+    bool discard_before_timeline_start, bool timing_diagnostics,
+    std::string* error) {
     if (!impl_->prepared)
         return Fail("ATFP engine static resources are not prepared", error);
     if (impl_->configured && !impl_->finished)
@@ -688,6 +793,15 @@ bool VdifAtfpUnpackEngine::BeginTransfer(
     }
     impl_->timeline = timeline;
     impl_->statistics = VdifAtfpStatistics();
+    impl_->statistics.timing_diagnostics_enabled = timing_diagnostics;
+    if (timing_diagnostics) {
+        impl_->worker_timing.assign(impl_->worker_count, Impl::WorkerTiming());
+        impl_->statistics.workers.assign(impl_->worker_count,
+                                         VdifAtfpWorkerTiming());
+        for (std::size_t index = 0; index < impl_->worker_count; ++index)
+            impl_->statistics.workers[index].cpu = impl_->thread_cpus.empty()
+                ? -1 : impl_->thread_cpus[index + 1U];
+    }
     impl_->raw_block_service_latency.Reset();
     impl_->raw_block_arrival_latency.Reset();
     impl_->has_previous_raw_block_entry = false;
@@ -960,6 +1074,7 @@ bool VdifAtfpUnpackEngine::ReleasePublishedBlock(
 }
 
 const VdifAtfpStatistics& VdifAtfpUnpackEngine::statistics() const {
+    impl_->UpdateWorkerTimingStatistics();
     return impl_->statistics;
 }
 

@@ -13,6 +13,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import statistics
@@ -141,6 +142,7 @@ class RateRequest:
     receiver_poll_batch: int = 32
     receiver_wr_num: int = 1024
     unpack_missing_per_second: bool = False
+    unpack_timing_diagnostics: bool = False
     unpack_start_delay_seconds: int = 0
     station_id: int | None = None
     sender_source_port: int | None = None
@@ -150,8 +152,13 @@ class RateRequest:
     baseline_profile_sha256: str | None = None
     experiment_name: str | None = None
     pipeline_profiler: str = "none"
+    receiver_host: str = "qths1"
+    start_lead_seconds: int = 180
 
     def validate(self) -> None:
+        _validate_receiver_host(self.receiver_host)
+        if type(self.start_lead_seconds) is not int or self.start_lead_seconds < 90:
+            raise ValueError("start_lead_seconds must be an integer >= 90")
         if (
             not math.isfinite(self.aggregate_gbps)
             or not math.isfinite(self.duration_seconds)
@@ -177,6 +184,10 @@ class RateRequest:
         if self.compute_consumer not in ("dbdisk", "dbnull"):
             raise ValueError("compute_consumer must be dbdisk or dbnull")
         topology = pipeline_topology(self.pipeline_stage)
+        if type(self.unpack_timing_diagnostics) is not bool or (
+            self.unpack_timing_diagnostics and not topology.uses_unpack_worker
+        ):
+            raise ValueError("unpack_timing_diagnostics requires unpack or full stage")
         if self.pipeline_profiler not in ("none", "nsys"):
             raise ValueError("pipeline_profiler must be none or nsys")
         if self.pipeline_profiler != "none" and self.pipeline_stage != "gpu":
@@ -321,6 +332,30 @@ def build_ssh_argv(
     return argv
 
 
+_RECEIVER_ENDPOINTS = {
+    "qths1": ("174.0.1.111", "98:03:9b:aa:99:d8"),
+    "qths2": ("174.0.1.112", "98:03:9b:aa:96:68"),
+}
+
+
+def _validate_receiver_host(host: str) -> None:
+    if host not in _RECEIVER_ENDPOINTS:
+        raise ValueError("receiver_host must be qths1 or qths2")
+
+
+def _validate_receiver_endpoint(source: dict[str, Any], host: str) -> None:
+    _validate_receiver_host(host)
+    receiver = source.get("receiver")
+    if receiver is None and host == "qths1":
+        return  # Preserve legacy validation of missing sections by the compiler.
+    expected = _RECEIVER_ENDPOINTS[host]
+    actual = (
+        receiver.get("destination_ip"), str(receiver.get("destination_mac", "")).lower()
+    ) if isinstance(receiver, dict) else (None, None)
+    if actual != expected:
+        raise ValueError(f"receiver endpoint does not match {host}: {actual}")
+
+
 def _atomic_json(path: pathlib.Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -356,6 +391,7 @@ class RatePlan:
     receiver_poll_batch: int = 32
     receiver_wr_num: int = 1024
     unpack_missing_per_second: bool = False
+    unpack_timing_diagnostics: bool = False
     unpack_start_delay_seconds: int = 0
     preparation_groups: int = 0
     packets_per_second: int = 0
@@ -365,6 +401,7 @@ class RatePlan:
     sender_source_port_101: int | None = None
     sender_source_port_102: int | None = None
     profile_evidence: dict[str, Any] = dataclasses.field(default_factory=dict)
+    receiver_host: str = "qths1"
 
     @property
     def sender_group_count(self) -> int:
@@ -891,6 +928,8 @@ def compile_rate_plan(
 
     try:
         observation = json.loads(template_path.read_text())
+        if request.pipeline_stage != "gpu":
+            _validate_receiver_endpoint(observation, request.receiver_host)
         wire_reference = pathlib.Path(observation["wire"]["profile"])
         if not wire_reference.is_absolute():
             observation["wire"]["profile"] = runtime_path(
@@ -1013,6 +1052,7 @@ def compile_rate_plan(
         receiver_poll_batch=request.receiver_poll_batch,
         receiver_wr_num=request.receiver_wr_num,
         unpack_missing_per_second=request.unpack_missing_per_second,
+        unpack_timing_diagnostics=request.unpack_timing_diagnostics,
         unpack_start_delay_seconds=request.unpack_start_delay_seconds,
         preparation_groups=preparation_groups,
         packets_per_second=packets_per_second,
@@ -1021,6 +1061,7 @@ def compile_rate_plan(
         sender_source_port=request.sender_source_port,
         sender_source_port_101=request.sender_source_port_101,
         sender_source_port_102=request.sender_source_port_102,
+        receiver_host=request.receiver_host,
     )
     profile_evidence: dict[str, Any]
     if request.baseline_profile_path is not None:
@@ -1040,7 +1081,9 @@ def compile_rate_plan(
                 and profile.pipeline_stage == "unpack"
             )
         )
-        if profile.target_host != "qths1" or not profile_stage_compatible:
+        if (
+            profile.target_host != request.receiver_host and not request.experiment_name
+        ) or not profile_stage_compatible:
             raise StageError(
                 "CONFIG_PREFLIGHT", ["validate-profile", str(profile.path)], 1,
                 "", "baseline profile host or pipeline stage does not match request",
@@ -1056,6 +1099,11 @@ def compile_rate_plan(
                 "SYNC_FAIL",
             )
         differences = task8c_profiles.compare_profile(plan, profile)
+        if profile.target_host != request.receiver_host:
+            differences.insert(0, {
+                "field": "target_host", "baseline": profile.target_host,
+                "effective": request.receiver_host,
+            })
         if differences and not request.experiment_name:
             raise StageError(
                 "CONFIG_PREFLIGHT", ["compare-profile", str(profile.path)], 1,
@@ -1312,7 +1360,7 @@ allowed_env = {
     name: os.environ[name]
     for name in (
         "PATH", "CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS",
-        "MALLOC_ARENA_MAX", "TASK8C_NUMA_NODE"
+        "MALLOC_ARENA_MAX", "TASK8C_NUMA_NODE", "LD_LIBRARY_PATH"
     )
     if name in os.environ
 }
@@ -1506,9 +1554,9 @@ echo $! >"$run_dir/reader.pid"'''
     else:
         reader_start = f'''{sink_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/reader.exit" {sink_prefix}{dbdisk_path} -k {consumer_key} -D "$run_dir/{consumer_name}" -s -W >"$run_dir/reader.log" 2>&1 &
 echo $! >"$run_dir/reader.pid"'''
-    compute_ring_prepare = "" if receive_only else f'''{processing_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/compute-ring.exit" {processing_prefix}{dada_db_path} -k {plan.compute_key} -b {plan.compute_block_bytes} -a 4096 -n {plan.compute_ring_blocks} -r 1 -p -w -l >"$run_dir/compute-ring.log" 2>&1 &
+    compute_ring_prepare = "" if receive_only else f'''touch "$run_dir/compute-ring.attempted"
+{processing_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/compute-ring.exit" {processing_prefix}{dada_db_path} -k {plan.compute_key} -b {plan.compute_block_bytes} -a 4096 -n {plan.compute_ring_blocks} -r 1 -p -w -l >"$run_dir/compute-ring.log" 2>&1 &
 echo $! >"$run_dir/compute-ring.pid"
-touch "$run_dir/compute-ring.created"
 '''
     prepare = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -1524,13 +1572,14 @@ check_ring_owner() {{
     fi
     exit 1
   fi
+  touch "$run_dir/$name-ring.created"
 }}
+touch "$run_dir/raw-ring.attempted"
 {ingress_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/raw-ring.exit" {ingress_prefix}{dada_db_path} -k {plan.raw_key} -b {plan.raw_block_bytes} -a 4096 -n {plan.raw_ring_blocks} -r 1 -p -w -l >"$run_dir/raw-ring.log" 2>&1 &
 echo $! >"$run_dir/raw-ring.pid"
-touch "$run_dir/raw-ring.created"
-{compute_ring_prepare}""" + (f'''{processing_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/output-ring.exit" {processing_prefix}{dada_db_path} -k {plan.output_key} -b {plan.output_block_bytes} -a 4096 -n {plan.output_ring_blocks} -r 1 -p -w -l >"$run_dir/output-ring.log" 2>&1 &
+{compute_ring_prepare}""" + (f'''touch "$run_dir/output-ring.attempted"
+{processing_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/output-ring.exit" {processing_prefix}{dada_db_path} -k {plan.output_key} -b {plan.output_block_bytes} -a 4096 -n {plan.output_ring_blocks} -r 1 -p -w -l >"$run_dir/output-ring.log" 2>&1 &
 echo $! >"$run_dir/output-ring.pid"
-touch "$run_dir/output-ring.created"
 ''' if full_gpu_pipeline else "") + f"""
 sleep 1
 check_ring_owner raw
@@ -1584,6 +1633,8 @@ report_readiness_failure() {
             " --diagnostics missing-per-second"
             if plan.unpack_missing_per_second else ""
         )
+        if plan.unpack_timing_diagnostics:
+            worker_diagnostics += " --diagnostics timing"
         pre_timeline_policy = (
             " --pre-timeline-policy discard"
             if plan.unpack_start_delay_seconds else ""
@@ -1701,6 +1752,12 @@ for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " 
     fi
   fi
 done
+for name in raw {"compute " if not receive_only else ""}{"output" if full_gpu_pipeline else ""}; do
+  if [[ -f "$run_dir/$name-ring.attempted" && ! -f "$run_dir/$name-ring.created" ]]; then
+    echo "$name ring allocation ownership is uncertain; preserving key and records" >&2
+    status=1
+  fi
+done
 if [[ -f "$run_dir/raw-ring.created" ]]; then
   {dada_db_path} -d -k {plan.raw_key} || status=1
 fi
@@ -1790,6 +1847,8 @@ summary = {{
             worker_argv += ["--thread-cpus", plan.worker_cpu_list]
         if plan.unpack_missing_per_second:
             worker_argv += ["--diagnostics", "missing-per-second"]
+        if plan.unpack_timing_diagnostics:
+            worker_argv += ["--diagnostics", "timing"]
         if plan.unpack_start_delay_seconds:
             worker_argv += ["--pre-timeline-policy", "discard"]
         if plan.packets_per_second:
@@ -1867,15 +1926,17 @@ def _build_gpu_qths_bundle(
 set -euo pipefail
 run_dir={remote_run_dir}
 mkdir -p "$run_dir/output"
+touch "$run_dir/compute-ring.attempted"
 {numa_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/compute-ring.exit" {numa_prefix}{dada_db_path} -k {plan.compute_key} -b {plan.compute_block_bytes} -a 4096 -n {plan.compute_ring_blocks} -r 1 -p -w -l >"$run_dir/compute-ring.log" 2>&1 &
 echo $! >"$run_dir/compute-ring.pid"
-touch "$run_dir/compute-ring.created"
+touch "$run_dir/output-ring.attempted"
 {numa_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/output-ring.exit" {numa_prefix}{dada_db_path} -k {plan.output_key} -b {plan.output_block_bytes} -a 4096 -n {plan.output_ring_blocks} -r 1 -p -w -l >"$run_dir/output-ring.log" 2>&1 &
 echo $! >"$run_dir/output-ring.pid"
-touch "$run_dir/output-ring.created"
 sleep 1
 kill -0 "$(cat "$run_dir/compute-ring.pid")"
+touch "$run_dir/compute-ring.created"
 kill -0 "$(cat "$run_dir/output-ring.pid")"
+touch "$run_dir/output-ring.created"
 '''
     start = f'''#!/usr/bin/env bash
 set -euo pipefail
@@ -1924,6 +1985,12 @@ for name in input-writer pipeline-worker reader output-ring compute-ring; do
     done
     kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
     kill -0 "$pid" 2>/dev/null && status=1
+  fi
+done
+for name in compute output; do
+  if [[ -f "$run_dir/$name-ring.attempted" && ! -f "$run_dir/$name-ring.created" ]]; then
+    echo "$name ring allocation ownership is uncertain; preserving key and records" >&2
+    status=1
   fi
 done
 if [[ -f "$run_dir/compute-ring.created" ]]; then
@@ -2031,7 +2098,7 @@ class SubprocessTransport:
 
 
 class RemoteObservationCompiler:
-    """Run the config compiler on qths1 and return its artifacts to HF."""
+    """Run the compiler on the selected receiver and return artifacts to HF."""
 
     def __init__(
         self,
@@ -2042,7 +2109,12 @@ class RemoteObservationCompiler:
         remote_project_root: pathlib.Path = pathlib.Path(
             "/home/user/wy/rdma_dada"
         ),
+        receiver_host: str = "qths1",
+        runtime_library_path: str | None = None,
     ) -> None:
+        _validate_receiver_host(receiver_host)
+        self.receiver_host = receiver_host
+        self.runtime_library_path = runtime_library_path
         self.transport = transport
         self.known_hosts = pathlib.Path(known_hosts).with_name(
             pathlib.Path(known_hosts).name + ".compiler"
@@ -2059,7 +2131,7 @@ class RemoteObservationCompiler:
         self._sequence = 0
 
     def map_runtime_path(self, path: pathlib.Path) -> str:
-        """Map repository-owned runtime inputs into the qths1 mirror."""
+        """Map repository-owned runtime inputs into the receiver mirror."""
         resolved = pathlib.Path(path).resolve()
         try:
             relative = resolved.relative_to(self.local_project_root)
@@ -2069,7 +2141,7 @@ class RemoteObservationCompiler:
 
     def _ssh(self, argv: Sequence[str], check: bool = True) -> subprocess.CompletedProcess[str]:
         return self.transport.run(
-            build_ssh_argv("qths1", argv, str(self.known_hosts)),
+            build_ssh_argv(self.receiver_host, argv, str(self.known_hosts)),
             "CONFIG_READY",
             check,
         )
@@ -2094,7 +2166,7 @@ class RemoteObservationCompiler:
         bootstrap = [
             "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", f"UserKnownHostsFile={self.known_hosts}",
-            "-o", "StrictHostKeyChecking=accept-new", "qths1", "--", "true",
+            "-o", "StrictHostKeyChecking=accept-new", self.receiver_host, "--", "true",
         ]
         self.transport.run(bootstrap, "CONFIG_READY", True)
         self._ssh(["mkdir", "-p", self.remote_root])
@@ -2110,7 +2182,7 @@ class RemoteObservationCompiler:
         self._prepare()
         self._sequence += 1
         remote_config = f"{self.remote_root}/config-{self._sequence}.json"
-        self._scp(str(config_path), f"qths1:{remote_config}")
+        self._scp(str(config_path), f"{self.receiver_host}:{remote_config}")
         budget_text = format(
             decimal.Decimal(str(budget_payload_gbps)), "f"
         ).rstrip("0").rstrip(".")
@@ -2118,6 +2190,8 @@ class RemoteObservationCompiler:
             str(self.compiler), "--config", remote_config,
             "--budget-payload-gbps", budget_text,
         ]
+        if self.runtime_library_path is not None:
+            argv = ["env", f"LD_LIBRARY_PATH={self.runtime_library_path}", *argv]
         if output_directory is None:
             argv.append("--preflight-only")
         else:
@@ -2132,7 +2206,7 @@ class RemoteObservationCompiler:
         if output_directory is not None:
             output_directory.parent.mkdir(parents=True, exist_ok=True)
             self._scp(
-                f"qths1:{remote_output}", str(output_directory.parent), recursive=True
+                f"{self.receiver_host}:{remote_output}", str(output_directory.parent), recursive=True
             )
 
     def close(self) -> None:
@@ -2166,7 +2240,20 @@ class SshBackend:
         nsys_path: pathlib.PurePosixPath = pathlib.PurePosixPath(
             "/usr/local/cuda-12.8/bin/nsys"
         ),
+        receiver_host: str = "qths1",
+        start_lead_seconds: int = 180,
+        runtime_library_path: str | None = None,
     ) -> None:
+        _validate_receiver_host(receiver_host)
+        if type(start_lead_seconds) is not int or start_lead_seconds < 90:
+            raise ValueError("start_lead_seconds must be an integer >= 90")
+        if runtime_library_path is not None and not re.fullmatch(
+            r"/[A-Za-z0-9_./+-]+(?::/[A-Za-z0-9_./+-]+)*", runtime_library_path
+        ):
+            raise ValueError("runtime_library_path must contain absolute library directories")
+        self.receiver_host = receiver_host
+        self.start_lead_seconds = start_lead_seconds
+        self.runtime_library_path = runtime_library_path
         self.transport = transport or SubprocessTransport()
         self.project_root = pathlib.Path(project_root)
         self.qths_binary_dir = pathlib.Path(
@@ -2182,6 +2269,7 @@ class SshBackend:
         self.local_run_dir = pathlib.Path()
         self.preparation: dict[str, Any] = {}
         self._rings_acquired: list[str] = []
+        self._ring_prepare_attempted = False
         self._capability_added = False
         self._sender_processes: list[Any] = []
         self._sender_runtime: list[dict[str, Any]] = []
@@ -2206,6 +2294,7 @@ class SshBackend:
         return RemoteObservationCompiler(
             self.transport, self.known_hosts, compiler, run_directory,
             self.project_root,
+            self.receiver_host, self.runtime_library_path,
         )
 
     def _ssh(
@@ -2256,6 +2345,10 @@ class SshBackend:
         self.transport.run(argv, "PREPARE", True)
 
     def prepare(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
+        if plan.topology.uses_receiver:
+            _validate_receiver_endpoint(plan.source, self.receiver_host)
+        if plan.receiver_host != self.receiver_host:
+            raise ValueError("plan receiver_host does not match backend receiver_host")
         self.local_run_dir = run_dir
         identity = re.sub(
             r"[^A-Za-z0-9_.-]+", "-", f"{run_dir.parent.name}-{run_dir.name}"
@@ -2275,7 +2368,7 @@ class SshBackend:
             sender_specs_for_plan(plan, sender_source_identity(plan, identity))
             if plan.topology.uses_network_senders else []
         )
-        for host in ("qths1", *(spec.host for spec in self._sender_specs)):
+        for host in (self.receiver_host, *(spec.host for spec in self._sender_specs)):
             self._bootstrap_host(host)
         start = (
             self._future_start_utc("PREPARE")
@@ -2284,6 +2377,9 @@ class SshBackend:
         self.preparation = {
             "start_utc": start,
             "remote_run_dir": self.remote_run_dir,
+            "receiver_host": self.receiver_host,
+            "start_lead_seconds": self.start_lead_seconds,
+            "runtime_library_path": self.runtime_library_path,
         }
         return dict(self.preparation)
 
@@ -2321,6 +2417,13 @@ class SshBackend:
                 path.write_bytes(content)
             else:
                 path.write_text(content)
+            if path.suffix == ".sh" and self.runtime_library_path is not None:
+                script = path.read_text()
+                first_line, rest = script.split("\n", 1)
+                path.write_text(
+                    first_line + "\nexport LD_LIBRARY_PATH="
+                    + shlex.quote(self.runtime_library_path) + "\n" + rest
+                )
             if path.suffix == ".sh":
                 path.chmod(0o755)
         self._sender_endpoints = []
@@ -2394,7 +2497,7 @@ class SshBackend:
         if self.pipeline_profiler == "nsys":
             nsys_path = str(self.nsys_path)
             available = self._ssh(
-                "qths1", ["test", "-x", nsys_path], "CONFIG_READY",
+                self.receiver_host, ["test", "-x", nsys_path], "CONFIG_READY",
                 check=False,
             )
             if available.returncode != 0:
@@ -2406,7 +2509,7 @@ class SshBackend:
                 )
         if plan.topology.uses_receiver:
             self._diagnostic_paths["ethtool"] = self._resolve_executable(
-                "ethtool", ("/usr/sbin/ethtool", "/usr/bin/ethtool"), "qths1"
+                "ethtool", ("/usr/sbin/ethtool", "/usr/bin/ethtool"), self.receiver_host
             )
         self._sender_ethtool_paths = {
             spec.host: self._resolve_executable(
@@ -2416,7 +2519,7 @@ class SshBackend:
             for spec in self._sender_specs
         }
         bundle_root = self._write_bundle(plan, str(preparation["start_utc"]))
-        for host in ("qths1", *(spec.host for spec in self._sender_specs)):
+        for host in (self.receiver_host, *(spec.host for spec in self._sender_specs)):
             self._ssh(host, ["mkdir", "-p", self.remote_run_dir], "CONFIG_READY")
         probe_hashes: dict[str, str] = {}
         probe_path = bundle_root / "probe_sender_endpoint.py"
@@ -2474,7 +2577,7 @@ class SshBackend:
         qths_hashes: dict[str, str] = {}
         for path in qths_files:
             self.transport.run(
-                self._scp_argv(str(path), f"qths1:{self.remote_run_dir}/{path.name}"),
+                self._scp_argv(str(path), f"{self.receiver_host}:{self.remote_run_dir}/{path.name}"),
                 "CONFIG_READY",
                 True,
             )
@@ -2482,25 +2585,25 @@ class SshBackend:
                 ["sha256sum", str(path)], "CONFIG_READY", True
             ).stdout.split()[0]
             remote_sha = self._ssh(
-                "qths1",
+                self.receiver_host,
                 ["sha256sum", f"{self.remote_run_dir}/{path.name}"],
                 "CONFIG_READY",
             ).stdout.split()[0]
             if local_sha != remote_sha:
                 raise StageError(
                     "CONFIG_READY",
-                    ["sha256sum", "qths1", path.name],
+                    ["sha256sum", self.receiver_host, path.name],
                     1,
                     f"local={local_sha} remote={remote_sha}",
                     "qths config SHA mismatch",
                 )
-            qths_hashes[f"qths1:{path.name}"] = local_sha
+            qths_hashes[f"{self.receiver_host}:{path.name}"] = local_sha
         hashes = dict(qths_hashes)
         hashes.update(probe_hashes)
         hashes.update(self._transfer_sender_configs(bundle_root))
         binaries = [
             *(
-                (("qths1", "rdma2dada", self.qths_binary_dir / "rdma2dada"),)
+                ((self.receiver_host, "rdma2dada", self.qths_binary_dir / "rdma2dada"),)
                 if plan.topology.uses_receiver else ()
             ),
             *(
@@ -2512,17 +2615,17 @@ class SshBackend:
         if plan.uses_unpack_worker:
             binaries.insert(
                 1,
-                ("qths1", "vdif_unpack_worker", self.qths_binary_dir / "vdif_unpack_worker"),
+                (self.receiver_host, "vdif_unpack_worker", self.qths_binary_dir / "vdif_unpack_worker"),
             )
         if plan.uses_pipeline_worker:
             binaries.insert(
                 2,
-                ("qths1", "pipeline_worker", self.qths_binary_dir / "pipeline_worker"),
+                (self.receiver_host, "pipeline_worker", self.qths_binary_dir / "pipeline_worker"),
             )
         if plan.pipeline_stage == "gpu":
             binaries.insert(
                 2,
-                ("qths1", "gpu_pressure_writer",
+                (self.receiver_host, "gpu_pressure_writer",
                  self.qths_binary_dir / "gpu_pressure_writer"),
             )
         binary_hashes = {}
@@ -2546,18 +2649,18 @@ class SshBackend:
         if self.pipeline_profiler == "nsys":
             nsys_path = str(self.nsys_path)
             output = self._ssh(
-                "qths1", ["sha256sum", nsys_path], "CONFIG_READY"
+                self.receiver_host, ["sha256sum", nsys_path], "CONFIG_READY"
             ).stdout.split()
             version = self._ssh(
-                "qths1", [nsys_path, "--version"], "CONFIG_READY"
+                self.receiver_host, [nsys_path, "--version"], "CONFIG_READY"
             ).stdout.strip()
             if not output:
                 raise StageError(
                     "CONFIG_READY", ["sha256sum", nsys_path], 1, "",
                     "missing Nsight Systems SHA256", "ENV_BLOCKED",
                 )
-            binary_hashes["qths1:nsys"] = output[0]
-            binary_paths["qths1:nsys"] = nsys_path
+            binary_hashes[f"{self.receiver_host}:nsys"] = output[0]
+            binary_paths[f"{self.receiver_host}:nsys"] = nsys_path
             profiler_evidence = {
                 "tool": "nsys",
                 "path": nsys_path,
@@ -2570,7 +2673,7 @@ class SshBackend:
         for tool in required_psrdada_tools:
             tool_path = self._psrdada_paths[tool]
             output = self._ssh(
-                "qths1", ["sha256sum", tool_path], "CONFIG_READY"
+                self.receiver_host, ["sha256sum", tool_path], "CONFIG_READY"
             ).stdout.split()
             if not output:
                 raise StageError(
@@ -2580,20 +2683,20 @@ class SshBackend:
                     "",
                     f"missing {tool} SHA256",
                 )
-            binary_hashes[f"qths1:{tool}"] = output[0]
-            binary_paths[f"qths1:{tool}"] = tool_path
+            binary_hashes[f"{self.receiver_host}:{tool}"] = output[0]
+            binary_paths[f"{self.receiver_host}:{tool}"] = tool_path
         if plan.topology.uses_receiver:
             ethtool_path = self._diagnostic_paths["ethtool"]
             output = self._ssh(
-                "qths1", ["sha256sum", ethtool_path], "CONFIG_READY"
+                self.receiver_host, ["sha256sum", ethtool_path], "CONFIG_READY"
             ).stdout.split()
             if not output:
                 raise StageError(
                     "CONFIG_READY", ["sha256sum", ethtool_path], 1, "",
                     "missing ethtool SHA256",
                 )
-            binary_hashes["qths1:ethtool"] = output[0]
-            binary_paths["qths1:ethtool"] = ethtool_path
+            binary_hashes[f"{self.receiver_host}:ethtool"] = output[0]
+            binary_paths[f"{self.receiver_host}:ethtool"] = ethtool_path
         for host, sender_ethtool_path in self._sender_ethtool_paths.items():
             output = self._ssh(
                 host, ["sha256sum", sender_ethtool_path], "CONFIG_READY"
@@ -2616,7 +2719,10 @@ class SshBackend:
             if plan.receiver_poll_cpu is not None:
                 preflight_argv += ["--poll-cpu", str(plan.receiver_poll_cpu)]
             receiver_preflight = self._ssh(
-                "qths1", preflight_argv, "CONFIG_READY"
+                self.receiver_host,
+                (["env", f"LD_LIBRARY_PATH={self.runtime_library_path}", *preflight_argv]
+                 if self.runtime_library_path is not None else preflight_argv),
+                "CONFIG_READY"
             ).stdout
         return {
             "config_sha": hashes,
@@ -2635,7 +2741,7 @@ class SshBackend:
 
     def _resolve_psrdada_tool(self, tool: str) -> str:
         discovered = self._ssh(
-            "qths1", ["which", tool], "CONFIG_READY", check=False
+            self.receiver_host, ["which", tool], "CONFIG_READY", check=False
         )
         if discovered.returncode == 0 and discovered.stdout.strip():
             return discovered.stdout.strip().splitlines()[0]
@@ -2646,7 +2752,7 @@ class SshBackend:
         )
         for candidate in candidates:
             executable = self._ssh(
-                "qths1", ["test", "-x", candidate], "CONFIG_READY", check=False
+                self.receiver_host, ["test", "-x", candidate], "CONFIG_READY", check=False
             )
             if executable.returncode == 0:
                 return candidate
@@ -2660,8 +2766,9 @@ class SshBackend:
         )
 
     def _resolve_executable(
-        self, tool: str, candidates: Sequence[str], host: str = "qths1"
+        self, tool: str, candidates: Sequence[str], host: str | None = None
     ) -> str:
+        host = host or self.receiver_host
         discovered = self._ssh(
             host, ["which", tool], "CONFIG_READY", check=False
         )
@@ -2698,7 +2805,7 @@ class SshBackend:
 
     def _future_start_utc(self, stage: str) -> str:
         epoch_text = self._ssh(
-            "qths1", ["date", "-u", "+%s"], stage
+            self.receiver_host, ["date", "-u", "+%s"], stage
         ).stdout.strip()
         try:
             epoch = int(epoch_text)
@@ -2712,7 +2819,7 @@ class SshBackend:
                 "ENV_BLOCKED",
             ) from error
         return dt.datetime.fromtimestamp(
-            epoch + 180, tz=dt.timezone.utc
+            epoch + self.start_lead_seconds, tz=dt.timezone.utc
         ).strftime("%Y-%m-%d-%H:%M:%S")
 
     def _transfer_sender_configs(self, bundle_root: pathlib.Path) -> dict[str, str]:
@@ -2748,9 +2855,10 @@ class SshBackend:
     def start_pipeline(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
         self._compute_consumer = plan.compute_consumer
         self._pipeline_stage = plan.pipeline_stage
+        self._ring_prepare_attempted = True
         try:
             self._ssh(
-                "qths1",
+                self.receiver_host,
                 ["bash", f"{self.remote_run_dir}/prepare.sh"],
                 "RINGS_READY",
             )
@@ -2775,7 +2883,7 @@ class SshBackend:
             binary = str(self.qths_binary_dir / "rdma2dada")
             try:
                 self._ssh(
-                    "qths1",
+                    self.receiver_host,
                     ["sudo", "-n", "setcap", "cap_net_raw+ep", binary],
                     "PIPELINE_READY",
                 )
@@ -2790,13 +2898,13 @@ class SshBackend:
                 ) from error
             self._capability_added = True
             self._ssh(
-                "qths1",
+                self.receiver_host,
                 ["touch", f"{self.remote_run_dir}/capability.added"],
                 "PIPELINE_READY",
             )
         try:
             self._ssh(
-                "qths1",
+                self.receiver_host,
                 ["bash", f"{self.remote_run_dir}/start.sh"],
                 "PIPELINE_READY",
             )
@@ -2815,11 +2923,11 @@ class SshBackend:
         }
         if plan.uses_unpack_worker:
             worker_ready_completed = self._ssh(
-                "qths1", ["cat", f"{self.remote_run_dir}/worker.ready"],
+                self.receiver_host, ["cat", f"{self.remote_run_dir}/worker.ready"],
                 "PIPELINE_READY",
             )
             affinity_completed = self._ssh(
-                "qths1", ["cat", f"{self.remote_run_dir}/worker-affinity.txt"],
+                self.receiver_host, ["cat", f"{self.remote_run_dir}/worker-affinity.txt"],
                 "PIPELINE_READY",
             )
             try:
@@ -2837,7 +2945,7 @@ class SshBackend:
 
     def _remaining_start_margin(self) -> float:
         now_text = self._ssh(
-            "qths1", ["date", "-u", "+%s"], "SENDERS_WAITING"
+            self.receiver_host, ["date", "-u", "+%s"], "SENDERS_WAITING"
         ).stdout.strip()
         start = dt.datetime.strptime(
             str(self.preparation["start_utc"]), "%Y-%m-%d-%H:%M:%S"
@@ -3013,12 +3121,12 @@ class SshBackend:
 
     def collect(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
         self._ssh(
-            "qths1",
+            self.receiver_host,
             ["bash", f"{self.remote_run_dir}/finish.sh"],
             "COLLECTING",
         )
         self._ssh(
-            "qths1",
+            self.receiver_host,
             ["python3", f"{self.remote_run_dir}/summarize.py"],
             "COLLECTING",
         )
@@ -3055,7 +3163,7 @@ class SshBackend:
             for name in artifact_names:
                 self.transport.run(
                     self._scp_argv(
-                        f"qths1:{self.remote_run_dir}/{name}",
+                        f"{self.receiver_host}:{self.remote_run_dir}/{name}",
                         str(qths_copy / name),
                     ),
                     "COLLECTING", True,
@@ -3063,7 +3171,7 @@ class SshBackend:
             if self.pipeline_profiler == "nsys":
                 self.transport.run(
                     self._scp_argv(
-                        f"qths1:{self.remote_run_dir}/nsys",
+                        f"{self.receiver_host}:{self.remote_run_dir}/nsys",
                         str(qths_copy),
                         recursive=True,
                     ),
@@ -3120,7 +3228,7 @@ class SshBackend:
         for name in artifact_names:
             self.transport.run(
                 self._scp_argv(
-                    f"qths1:{self.remote_run_dir}/{name}", str(qths_copy / name)
+                    f"{self.receiver_host}:{self.remote_run_dir}/{name}", str(qths_copy / name)
                 ),
                 "COLLECTING",
                 True,
@@ -3140,6 +3248,7 @@ class SshBackend:
                 pipeline_worker_log,
                 expect_pipeline_worker=plan.uses_pipeline_worker,
                 expect_missing_per_second=plan.unpack_missing_per_second,
+                expect_timing_diagnostics=plan.unpack_timing_diagnostics,
                 worker_process=json.loads(
                     (qths_copy / "worker.process.json").read_text()
                 ),
@@ -3212,7 +3321,7 @@ class SshBackend:
         owned_rings = list(dict.fromkeys(resources.rings + self._rings_acquired))
         capability_added = resources.capability_added or self._capability_added
         has_runtime_resources = bool(
-            owned_processes or owned_rings or capability_added
+            owned_processes or owned_rings or capability_added or self._ring_prepare_attempted
         )
         if self.remote_run_dir and has_runtime_resources:
             diagnostic_root = run_dir / "qths-cleanup"
@@ -3245,7 +3354,7 @@ class SshBackend:
                 try:
                     completed = self.transport.run(
                         self._scp_argv(
-                            f"qths1:{self.remote_run_dir}/{name}",
+                            f"{self.receiver_host}:{self.remote_run_dir}/{name}",
                             str(diagnostic_root / name),
                         ),
                         "CLEANUP",
@@ -3260,7 +3369,7 @@ class SshBackend:
                 try:
                     completed = self.transport.run(
                         self._scp_argv(
-                            f"qths1:{self.remote_run_dir}/nsys",
+                            f"{self.receiver_host}:{self.remote_run_dir}/nsys",
                             str(diagnostic_root),
                             recursive=True,
                         ),
@@ -3271,15 +3380,17 @@ class SshBackend:
                         diagnostic_errors.append(diagnostic)
                 except Exception as error:
                     diagnostic_errors.append(repr(error))
-        if self.remote_run_dir and (owned_rings or capability_added):
+        scoped_cleanup_succeeded = False
+        if self.remote_run_dir and (owned_rings or capability_added or self._ring_prepare_attempted):
             try:
                 completed = self._ssh(
-                    "qths1",
+                    self.receiver_host,
                     ["bash", f"{self.remote_run_dir}/cleanup.sh"],
                     "CLEANUP",
                     check=False,
                 )
                 record_nonzero(completed)
+                scoped_cleanup_succeeded = completed.returncode == 0
             except Exception as error:
                 errors.append(repr(error))
             diagnostic_root = run_dir / "qths-cleanup"
@@ -3289,10 +3400,13 @@ class SshBackend:
                 "output-ring.process.json", "receiver.process.json",
                 "worker.process.json", "pipeline-worker.process.json",
                 "reader.process.json", "input-writer.process.json",
+                "raw-ring.attempted", "compute-ring.attempted", "output-ring.attempted",
+                "raw-ring.created", "compute-ring.created", "output-ring.created",
+                "raw-ring.pid", "compute-ring.pid", "output-ring.pid",
             ):
                 completed = self.transport.run(
                     self._scp_argv(
-                        f"qths1:{self.remote_run_dir}/{name}",
+                        f"{self.receiver_host}:{self.remote_run_dir}/{name}",
                         str(diagnostic_root / name),
                     ),
                     "CLEANUP", check=False,
@@ -3300,10 +3414,10 @@ class SshBackend:
                 diagnostic = nonzero_diagnostic(completed)
                 if diagnostic is not None:
                     diagnostic_errors.append(diagnostic)
-        if self.remote_run_dir:
+        if self.remote_run_dir and not errors:
             try:
                 completed = self._ssh(
-                    "qths1",
+                    self.receiver_host,
                     ["rm", "-rf", self.remote_run_dir],
                     "CLEANUP",
                     check=False,
@@ -3312,7 +3426,7 @@ class SshBackend:
             except Exception as error:
                 errors.append(repr(error))
         for host in dict.fromkeys(spec.host for spec in self._sender_specs):
-            if self.remote_run_dir:
+            if self.remote_run_dir and not errors:
                 try:
                     completed = self._ssh(
                         host,
@@ -3324,13 +3438,14 @@ class SshBackend:
                 except Exception as error:
                     errors.append(repr(error))
         try:
-            if self.known_hosts.exists():
+            if not errors and self.known_hosts.exists():
                 self.known_hosts.unlink()
         except Exception as error:
             errors.append(repr(error))
         return {
-            "rings_destroyed": owned_rings,
-            "capability_removed": capability_added,
+            "rings_destroyed": owned_rings if scoped_cleanup_succeeded else [],
+            "capability_removed": capability_added and scoped_cleanup_succeeded,
+            "retained_remote_run_dir": self.remote_run_dir if errors else None,
             "errors": errors,
             "diagnostic_errors": diagnostic_errors,
             "CLEANUP_RESULT": "PASS" if not errors else "FAIL",
@@ -4036,6 +4151,85 @@ def _validate_unpack_observability_metrics(unpack: dict[str, Any]) -> None:
         )
 
 
+def _parse_unpack_timing_diagnostics(
+    worker_log: str, required: bool,
+) -> dict[str, Any]:
+    lines = re.findall(r"VDIF unpack timing diagnostics:\s*([^\r\n]*)", worker_log)
+    unavailable = {"enabled": False, "available": False}
+    if not lines and not required:
+        return unavailable  # Historical logs did not advertise this diagnostic.
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate timing key: {key}")
+            result[key] = value
+        return result
+
+    def unsigned(value):
+        return type(value) is int and value >= 0
+
+    def aggregate(value):
+        if not isinstance(value, dict) or any(
+            not unsigned(value.get(name)) for name in ("samples", "total_ns", "max_ns")
+        ):
+            raise ValueError("invalid timing aggregate")
+        if value["max_ns"] > value["total_ns"] or (
+            value["samples"] == 0 and (value["total_ns"] or value["max_ns"])
+        ):
+            raise ValueError("inconsistent timing aggregate")
+
+    try:
+        if len(lines) != 1:
+            raise ValueError("timing diagnostics missing or duplicated")
+        timing = json.loads(lines[0], object_pairs_hook=unique_object)
+        if not isinstance(timing, dict) or type(timing.get("enabled")) is not bool:
+            raise ValueError("timing enabled flag missing")
+        if not timing["enabled"]:
+            if required:
+                raise ValueError("requested timing diagnostics are disabled")
+            return unavailable
+        if type(timing.get("available")) is not bool:
+            raise ValueError("timing available flag missing")
+        if not timing["available"]:
+            if required:
+                raise ValueError("requested timing diagnostics unavailable")
+            return timing
+        for name in ("worker_parse", "worker_copy", "parse_workers", "copy_workers",
+                     "prepare_missing", "lease_wait", "writer_copy", "writer_commit"):
+            aggregate(timing.get(name))
+        for name in ("worker_copy_bytes", "prepare_missing_zero_calls",
+                     "prepare_missing_zero_bytes", "writer_copy_bytes"):
+            if not unsigned(timing.get(name)):
+                raise ValueError(f"invalid timing bytes/count: {name}")
+        workers = timing.get("workers")
+        if not isinstance(workers, list) or not workers:
+            raise ValueError("timing worker details missing")
+        for index, worker in enumerate(workers):
+            if (not isinstance(worker, dict) or type(worker.get("index")) is not int
+                    or worker["index"] != index or type(worker.get("cpu")) is not int
+                    or worker["cpu"] < -1 or not unsigned(worker.get("copy_bytes"))):
+                raise ValueError("invalid timing worker identity/bytes")
+            aggregate(worker.get("parse"))
+            aggregate(worker.get("copy"))
+        for name in ("parse", "copy"):
+            expected = {
+                "samples": sum(worker[name]["samples"] for worker in workers),
+                "total_ns": sum(worker[name]["total_ns"] for worker in workers),
+                "max_ns": max(worker[name]["max_ns"] for worker in workers),
+            }
+            if timing[f"worker_{name}"] != expected:
+                raise ValueError("worker timing totals do not reconcile")
+        if timing["worker_copy_bytes"] != sum(w["copy_bytes"] for w in workers):
+            raise ValueError("worker timing bytes do not reconcile")
+        return timing
+    except (ValueError, TypeError, KeyError) as error:
+        raise StageError("COLLECTING", ["parse", "worker.log", "timing"], 1,
+                         worker_log, f"invalid unpack timing diagnostics: {error}",
+                         "HARNESS_FAIL") from error
+
+
 def parse_qths_statistics(
     receiver_log: str,
     worker_log: str,
@@ -4044,6 +4238,7 @@ def parse_qths_statistics(
     expect_pipeline_worker: bool = True,
     expect_missing_per_second: bool = False,
     worker_process: dict[str, Any] | None = None,
+    expect_timing_diagnostics: bool = False,
 ) -> dict[str, Any]:
     receiver = _parse_receiver_statistics(receiver_log)
     unpack_match = re.search(
@@ -4196,6 +4391,9 @@ def parse_qths_statistics(
         )
     })
     _validate_unpack_observability_metrics(unpack)
+    unpack["timing_diagnostics"] = _parse_unpack_timing_diagnostics(
+        worker_log, expect_timing_diagnostics
+    )
     if worker_process is not None:
         try:
             process_cpu = {
@@ -4343,7 +4541,7 @@ class RatePointController:
         return {
             "run_id": self.run_id,
             "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "hosts": ["HF", "qths1", *sender_hosts],
+            "hosts": ["HF", plan.receiver_host, *sender_hosts],
             "plan": plan.as_dict(),
             "controller": str(controller_path),
             "controller_sha256": hashlib.sha256(controller_path.read_bytes()).hexdigest(),
@@ -4651,6 +4849,7 @@ class RatePointController:
 _EVIDENCE_LINE = re.compile(
     r"(?:^\s*\{.*\}\s*$|Receive summary:|Direct receive summary:|"
     r"VDIF unpack statistics:|VDIF unpack station statistics:|"
+    r"VDIF unpack timing diagnostics:|"
     r"VDIF missing per second:|transfer (?:opened|completed)|\bEOD\b|"
     r"\b(?:ERROR|WARNING|WARN|FAIL|FATAL)\b|Could not |"
     r"Created DADA |Destroyed DADA )",
@@ -4744,6 +4943,7 @@ def _compact_processes(run_dir: pathlib.Path,
         "input-writer.process.json": "gpu_pressure_writer",
     }
     plan = manifest.get("plan", {})
+    receiver_host = plan.get("receiver_host", "qths1") if isinstance(plan, dict) else "qths1"
     consumer_ring = pipeline_topology(
         str(plan.get("pipeline_stage", "full"))
     ).consumer_ring if isinstance(plan, dict) else "output"
@@ -4755,7 +4955,7 @@ def _compact_processes(run_dir: pathlib.Path,
             value = _load_json_file(root / file_name, None)
             if isinstance(value, dict):
                 value = dict(value)
-                value["host"] = "qths1"
+                value["host"] = receiver_host
                 value["role"] = role
                 qths_records[role] = value
     binary_sha = manifest.get("config", {}).get("binary_sha", {})
@@ -4782,7 +4982,7 @@ def _compact_processes(run_dir: pathlib.Path,
             worker_affinity = affinity_path.read_text(errors="replace").strip()
     for role, value in qths_records.items():
         binary_name = binary_role.get(role)
-        key = f"qths1:{binary_name}" if binary_name else ""
+        key = f"{receiver_host}:{binary_name}" if binary_name else ""
         value["binary_sha256"] = binary_sha.get(key)
         value["binary_path"] = binary_path.get(key)
         value["config_sha256"] = (
@@ -5283,6 +5483,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aggregate-gbps", type=float, required=True)
     parser.add_argument("--duration-seconds", type=float, default=10.0)
+    parser.add_argument("--receiver-host", choices=("qths1", "qths2"), default="qths1")
+    parser.add_argument("--start-lead-seconds", type=int, default=180,
+                        help="receiver-clock scheduling lead; no additional suite sleep")
+    parser.add_argument("--runtime-library-path",
+                        help="explicit LD_LIBRARY_PATH for receiver-side compiler and wrappers")
     parser.add_argument(
         "--missing-wait-ms",
         type=float,
@@ -5377,6 +5582,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="enable opt-in VDIF missing-packet counts by expected second",
     )
     parser.add_argument(
+        "--unpack-timing-diagnostics", action="store_true",
+        help="opt-in bounded unpack worker/range/writer timing (unpack/full only)",
+    )
+    parser.add_argument(
         "--unpack-start-delay-seconds",
         type=int,
         default=None,
@@ -5428,7 +5637,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--qths-binary-dir",
         type=pathlib.Path,
         help=(
-            "required with --execute: qths1 directory containing the exact "
+            "required with --execute: receiver directory containing the exact "
             "rdma2dada and, when used, vdif_unpack_worker build under test"
         ),
     )
@@ -5511,6 +5720,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         ),
         receiver_wr_num=args.receiver_wr_num if args.receiver_wr_num is not None else 1024,
         unpack_missing_per_second=args.unpack_missing_per_second,
+        unpack_timing_diagnostics=args.unpack_timing_diagnostics,
         unpack_start_delay_seconds=(
             args.unpack_start_delay_seconds
             if args.unpack_start_delay_seconds is not None else 0
@@ -5521,6 +5731,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         sender_source_port_102=args.sender_source_port_102,
         experiment_name=args.experiment_name,
         pipeline_profiler=args.pipeline_profiler,
+        receiver_host=args.receiver_host,
+        start_lead_seconds=args.start_lead_seconds,
     )
     if args.baseline_profile is not None:
         try:
@@ -5535,7 +5747,9 @@ def main(argv: Iterable[str] | None = None) -> int:
                 and profile.pipeline_stage == "unpack"
             )
         )
-        if profile.target_host != "qths1" or not profile_stage_compatible:
+        if (
+            profile.target_host != request.receiver_host and not request.experiment_name
+        ) or not profile_stage_compatible:
             print(
                 "baseline profile host or pipeline stage does not match request",
                 file=sys.stderr,
@@ -5584,6 +5798,9 @@ def main(argv: Iterable[str] | None = None) -> int:
         qths_binary_dir=args.qths_binary_dir,
         sender_binary_dir=args.sender_binary_dir,
         pipeline_profiler=args.pipeline_profiler,
+        receiver_host=args.receiver_host,
+        start_lead_seconds=args.start_lead_seconds,
+        runtime_library_path=args.runtime_library_path,
     )
     default_result_id = result_directory_name(request)
     if args.preflight_only:
@@ -5609,6 +5826,9 @@ def main(argv: Iterable[str] | None = None) -> int:
                 qths_binary_dir=args.qths_binary_dir,
                 sender_binary_dir=args.sender_binary_dir,
                 pipeline_profiler=args.pipeline_profiler,
+                receiver_host=args.receiver_host,
+                start_lead_seconds=args.start_lead_seconds,
+                runtime_library_path=args.runtime_library_path,
             ),
             args.result_root,
             args.warmup_runs,

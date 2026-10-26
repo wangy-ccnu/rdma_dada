@@ -193,6 +193,7 @@ struct WorkerRuntime {
           input_block_capacity(0), output_block_capacity(0),
           raw_block_sequence(0), output_eod_sent(false), transfers_started(0),
           collect_missing_per_second(false),
+          timing_diagnostics(false),
           discard_before_timeline_start(false), groups_per_second(0U),
           lifecycle_input_eod(false), lifecycle_close_ok(false) {}
 
@@ -215,12 +216,63 @@ struct WorkerRuntime {
     bool output_eod_sent;
     std::uint64_t transfers_started;
     bool collect_missing_per_second;
+    bool timing_diagnostics;
     bool discard_before_timeline_start;
     std::uint64_t groups_per_second;
     bool lifecycle_input_eod;
     bool lifecycle_close_ok;
     std::vector<int> thread_cpus;
 };
+
+void WriteTimingAggregate(std::ostream& output, const char* name,
+                          const unpack::AtfpTimingAggregate& value) {
+    output << ",\"" << name << "\":{\"samples\":" << value.samples
+           << ",\"total_ns\":" << value.total_ns
+           << ",\"max_ns\":" << value.max_ns << '}';
+}
+
+// One serialization feeds both the compact log and lifecycle result JSON.
+// Read only after the asynchronous writer has joined (Finish or Abort).
+std::string TimingDiagnosticsJson(const WorkerRuntime& runtime) {
+    std::ostringstream output;
+    output << "{\"enabled\":" << (runtime.timing_diagnostics ? "true" : "false");
+    if (runtime.timing_diagnostics) {
+        const unpack::VdifAtfpStatistics& engine = runtime.engine.statistics();
+        const unpack::AtfpBlockWriterStatistics& writer =
+            runtime.writer.writer_statistics();
+        const bool available = engine.timing_diagnostics_enabled &&
+                               writer.timing_diagnostics_enabled;
+        output << ",\"available\":" << (available ? "true" : "false");
+        if (available) {
+            WriteTimingAggregate(output, "worker_parse", engine.worker_parse);
+            WriteTimingAggregate(output, "worker_copy", engine.worker_copy);
+            WriteTimingAggregate(output, "parse_workers", engine.parse_workers);
+            WriteTimingAggregate(output, "copy_workers", engine.copy_workers);
+            WriteTimingAggregate(output, "prepare_missing", engine.prepare_missing);
+            WriteTimingAggregate(output, "lease_wait", engine.lease_wait);
+            WriteTimingAggregate(output, "writer_copy", writer.copy);
+            WriteTimingAggregate(output, "writer_commit", writer.commit);
+            output << ",\"worker_copy_bytes\":" << engine.worker_copy_bytes
+                   << ",\"prepare_missing_zero_calls\":"
+                   << engine.prepare_missing_zero_calls
+                   << ",\"prepare_missing_zero_bytes\":"
+                   << engine.prepare_missing_zero_bytes
+                   << ",\"writer_copy_bytes\":" << writer.copy_bytes
+                   << ",\"workers\":[";
+            for (std::size_t index = 0; index < engine.workers.size(); ++index) {
+                if (index) output << ',';
+                const unpack::VdifAtfpWorkerTiming& worker = engine.workers[index];
+                output << "{\"index\":" << index << ",\"cpu\":" << worker.cpu;
+                WriteTimingAggregate(output, "parse", worker.parse);
+                WriteTimingAggregate(output, "copy", worker.copy);
+                output << ",\"copy_bytes\":" << worker.copy_bytes << '}';
+            }
+            output << ']';
+        }
+    }
+    output << '}';
+    return output.str();
+}
 
 void SetFailure(WorkerRuntime* runtime, const std::string& message) {
     if (!runtime) return;
@@ -269,7 +321,7 @@ bool ConfigureAsyncWriter(WorkerRuntime* runtime, std::string* error) {
         [runtime](std::uint64_t lease, std::string* release_error) {
             return runtime->engine.ReleasePublishedBlock(lease, release_error);
         },
-        error);
+        error, runtime->timing_diagnostics);
 }
 
 bool ValidateRingCapacities(WorkerRuntime* runtime, ipcio_t* input_data,
@@ -417,6 +469,7 @@ int OpenTransfer(dada_client_t* client) {
         if (!runtime->engine.BeginTransfer(
                 runtime->timeline, runtime->collect_missing_per_second,
                 runtime->discard_before_timeline_start,
+                runtime->timing_diagnostics,
                 &error)) {
             SetFailure(runtime, "cannot begin VDIF unpack transfer: " + error);
             return -1;
@@ -537,12 +590,16 @@ int CloseTransferBody(dada_client_t* client) {
         }
     }
 
+    if (runtime->failed) runtime->writer.Abort();
+
     const unpack::VdifAtfpStatistics& statistics =
         runtime->engine.statistics();
     const unpack::AtfpBlockWriterStatistics& writer_statistics =
         runtime->writer.writer_statistics();
     const unpack::AsyncAtfpBlockWriterStatistics& async_statistics =
         runtime->writer.statistics();
+    multilog(runtime->log, LOG_INFO, "VDIF unpack timing diagnostics: %s\n",
+             TimingDiagnosticsJson(*runtime).c_str());
     const double loss_percent =
         statistics.expected_station_packets == 0
             ? 0.0
@@ -702,7 +759,7 @@ void PrintUsage(const char* program) {
               << " [--reorder-horizon-groups GROUPS]"
               << " [--ready-file PATH]"
               << " [--result-json PATH]"
-              << " [--diagnostics missing-per-second]"
+              << " [--diagnostics missing-per-second] [--diagnostics timing]"
               << " [--pre-timeline-policy discard]"
               << " [--groups-per-second GROUPS]"
               << " [--thread-cpus COORDINATOR,WORKER...,WRITER]\n";
@@ -716,6 +773,7 @@ int main(int argc, char** argv) {
     std::string result_path;
     std::uint64_t reorder_horizon_groups = 0U;
     bool collect_missing_per_second = false;
+    bool timing_diagnostics = false;
     bool discard_before_timeline_start = false;
     std::uint64_t groups_per_second = 0U;
     std::vector<int> thread_cpus;
@@ -742,6 +800,9 @@ int main(int argc, char** argv) {
                    value == "missing-per-second" &&
                    !collect_missing_per_second) {
             collect_missing_per_second = true;
+        } else if (option == "--diagnostics" && value == "timing" &&
+                   !timing_diagnostics) {
+            timing_diagnostics = true;
         } else if (option == "--pre-timeline-policy" &&
                    value == "discard" &&
                    !discard_before_timeline_start) {
@@ -775,6 +836,7 @@ int main(int argc, char** argv) {
     if (reorder_horizon_groups != 0U)
         runtime.config.reorder_horizon_groups = reorder_horizon_groups;
     runtime.collect_missing_per_second = collect_missing_per_second;
+    runtime.timing_diagnostics = timing_diagnostics;
     runtime.discard_before_timeline_start = discard_before_timeline_start;
     runtime.groups_per_second = groups_per_second;
     runtime.thread_cpus = thread_cpus;
@@ -938,7 +1000,8 @@ int main(int argc, char** argv) {
         if (i) final_result << ',';
         final_result << statistics.station_highest_ordinals[i];
     }
-    final_result << "]}\n";
+    final_result << "],\"timing_diagnostics\":"
+                 << TimingDiagnosticsJson(runtime) << "}\n";
     if (!PublishLifecycleJson(result_path, final_result.str())) {
         std::cerr << "vdif_unpack_worker: cannot publish lifecycle result file\n";
         return EXIT_FAILURE;

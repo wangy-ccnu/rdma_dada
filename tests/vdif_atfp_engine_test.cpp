@@ -4,11 +4,14 @@
 #include "rdma_dada/modules/vdif_unpack/vdif_unpack_engine.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -513,6 +516,156 @@ void TestStaticPrepareThenBeginTransfer() {
            "ATFP timeline begins without reallocating static resources: " + error);
 }
 
+void TestTimingDiagnosticsPreserveOutputAndReset() {
+    std::vector<CollectedBlock> outputs[2];
+    unpack::VdifAtfpUnpackEngine engine;
+    std::string error;
+    Expect(engine.ConfigureThreadCpus(std::vector<int>{0, 1, 2, 3, 4}, &error),
+           "timing worker CPU order configures");
+    Expect(engine.Prepare(MakeConfig(), MakePipeline(), MakeLayout(), &error),
+           "timing engine prepares: " + error);
+    for (int enabled = 0; enabled < 2; ++enabled) {
+        Expect(engine.BeginTransfer(MakeTimeline(3), true, false,
+                                    enabled != 0, &error),
+               "timing transfer begins: " + error);
+        std::vector<std::uint8_t> records;
+        AppendCompleteGroup(&records, 0);
+        Append(&records, MakeRecord(0, 101, 0)); // duplicate is not copied
+        Append(&records, MakeRecord(1, 205, 1, true)); // zero-filled
+        Expect(engine.ConsumeRawBlock(records.data(), records.size(), 0,
+                                       Collect(&outputs[enabled]), &error),
+               "timing records consume: " + error);
+        Expect(engine.Finish(Collect(&outputs[enabled]), &error),
+               "timing transfer finishes: " + error);
+        const unpack::VdifAtfpStatistics& stats = engine.statistics();
+        Expect(stats.timing_diagnostics_enabled == (enabled != 0),
+               "timing availability is explicit");
+        Expect(stats.worker_copy_bytes == (enabled ? 120U : 0U),
+               "only accepted payloads count as worker copy bytes");
+        Expect(stats.prepare_missing_zero_bytes == (enabled ? 240U : 0U) &&
+                   stats.prepare_missing_zero_calls == (enabled ? 6U : 0U),
+               "missing ranges and final tail report exact zero-fill bytes");
+        Expect(stats.parse_workers.samples == static_cast<unsigned>(enabled) &&
+                   stats.copy_workers.samples == static_cast<unsigned>(enabled) &&
+                   stats.prepare_missing.samples == (enabled ? 2U : 0U),
+               "timing batches and ranges are counted only when enabled");
+        Expect(stats.lease_wait.samples == 0U,
+               "an unblocked slot does not acquire timing samples");
+        if (enabled) {
+            Expect(stats.workers.size() == 3U &&
+                       stats.workers[0].cpu == 1 && stats.workers[1].cpu == 2 &&
+                       stats.workers[2].cpu == 3 &&
+                       stats.workers[0].copy_bytes == 40U &&
+                       stats.workers[1].copy_bytes == 80U &&
+                       stats.workers[2].copy_bytes == 0U &&
+                       stats.worker_parse.samples == 3U &&
+                       stats.worker_copy.samples == 3U,
+                   "each worker keeps CPU-correlated batch service and accepted bytes");
+            Expect(stats.parse_workers.total_ns > 0U &&
+                       stats.worker_parse.total_ns > 0U &&
+                       stats.worker_copy.total_ns > 0U,
+                   "enabled worker batches have measured service time");
+        }
+    }
+    Expect(outputs[0].size() == 2U && outputs[1].size() == 2U,
+           "both modes publish full plus tail block");
+    if (outputs[0].size() == 2U && outputs[1].size() == 2U)
+        Expect(outputs[0][0].bytes == outputs[1][0].bytes &&
+                   outputs[0][1].bytes == outputs[1][1].bytes,
+               "timing on/off outputs are byte-identical");
+    Expect(engine.BeginTransfer(MakeTimeline(1), &error),
+           "subsequent default transfer begins");
+    Expect(!engine.statistics().timing_diagnostics_enabled &&
+               engine.statistics().worker_copy_bytes == 0U &&
+               engine.statistics().worker_parse.samples == 0U,
+           "transfer reset disables timing and clears worker aggregates");
+    std::vector<CollectedBlock> tail;
+    Expect(engine.Finish(Collect(&tail), &error), "reset transfer finishes");
+}
+
+void TestTimingMeasuresOnlyBlockedLeaseAndAsyncReset() {
+    unpack::VdifAtfpUnpackEngine engine;
+    std::string error;
+    Expect(engine.Prepare(MakeConfig(), MakePipeline(), MakeLayout(), &error),
+           "lease timing engine prepares");
+    for (int enabled = 1; enabled >= 0; --enabled) {
+        Expect(engine.BeginTransfer(MakeTimeline(6), false, false,
+                                    enabled != 0, &error),
+               "async timing transfer begins");
+        std::uint64_t held_lease = 0U;
+        const unpack::VdifAtfpBlockEmitter emit =
+            [&engine, &held_lease](const unpack::AtfpBlockView& view,
+                                   std::string* failure) {
+                if (held_lease == 0U) {
+                    held_lease = view.lease_id;
+                    return true;
+                }
+                return engine.ReleasePublishedBlock(view.lease_id, failure);
+            };
+        std::vector<std::uint8_t> records;
+        AppendCompleteGroup(&records, 0);
+        AppendCompleteGroup(&records, 1);
+        Expect(engine.ConsumeRawBlockAsync(records.data(), records.size(), 0,
+                                            emit, &error), "first lease held");
+        records.clear();
+        AppendCompleteGroup(&records, 2);
+        AppendCompleteGroup(&records, 3);
+        Expect(engine.ConsumeRawBlockAsync(records.data(), records.size(), 1,
+                                            emit, &error), "second lease released");
+        records.clear();
+        AppendCompleteGroup(&records, 4);
+        AppendCompleteGroup(&records, 5);
+        std::atomic<bool> entered(false), completed(false);
+        bool consumed = false;
+        std::thread consumer([&] {
+            entered.store(true);
+            consumed = engine.ConsumeRawBlockAsync(records.data(), records.size(),
+                                                    2, emit, &error);
+            completed.store(true);
+        });
+        while (!entered.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        Expect(!completed.load(), "leased payload cannot be overwritten");
+        std::string release_error;
+        Expect(engine.ReleasePublishedBlock(held_lease, &release_error),
+               "held lease releases");
+        consumer.join();
+        Expect(consumed && completed.load(), "consumer resumes after release");
+        Expect(engine.FinishAsync(emit, &error), "async timed transfer finishes");
+        Expect(engine.statistics().lease_wait.samples ==
+                   static_cast<unsigned>(enabled),
+               "only actual blocked leases count, and only when enabled");
+        if (enabled)
+            Expect(engine.statistics().lease_wait.total_ns > 0U,
+                   "blocked lease records elapsed time");
+        Expect(engine.statistics().worker_copy_bytes == (enabled ? 720U : 0U),
+               "async transfer reset has no stale worker copy totals");
+    }
+}
+
+void TestTimingRetainsPartialEvidenceAfterEmitterFailure() {
+    unpack::VdifAtfpUnpackEngine engine;
+    std::string error;
+    Expect(engine.Prepare(MakeConfig(), MakePipeline(), MakeLayout(), &error) &&
+               engine.BeginTransfer(MakeTimeline(2), false, false, true, &error),
+           "failed-emitter timing transfer begins");
+    std::vector<std::uint8_t> records;
+    AppendCompleteGroup(&records, 0);
+    AppendCompleteGroup(&records, 1);
+    Expect(!engine.ConsumeRawBlock(records.data(), records.size(), 0,
+               [](const unpack::AtfpBlockView&, std::string* failure) {
+                   *failure = "injected emitter failure";
+                   return false;
+               }, &error), "emitter failure propagates");
+    Expect(error == "injected emitter failure", "original failure is retained");
+    Expect(engine.statistics().worker_copy_bytes == 240U &&
+               engine.statistics().worker_copy.samples == 1U &&
+               engine.statistics().workers[0].copy_bytes == 240U,
+           "failure snapshot retains reconciled completed worker evidence");
+    Expect(engine.statistics().worker_copy_bytes == 240U,
+           "repeated failure snapshots are idempotent");
+}
+
 void TestOptionalMissingPacketsPerSecondStatistics() {
     unpack::VdifTimeline timeline = MakeTimeline(4);
     timeline.group_period_ps = UINT64_C(500000000000);
@@ -746,6 +899,9 @@ void TestExpectedTransferOverflowIsRejected() {
 }  // namespace
 
 int main() {
+    TestTimingRetainsPartialEvidenceAfterEmitterFailure();
+    TestTimingMeasuresOnlyBlockedLeaseAndAsyncReset();
+    TestTimingDiagnosticsPreserveOutputAndReset();
     TestFixedLatencyHistogramReportsBoundedQuantiles();
     {
         unpack::VdifAtfpUnpackEngine engine;

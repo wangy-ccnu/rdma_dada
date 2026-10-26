@@ -6,6 +6,13 @@ namespace rdma_dada {
 namespace modules {
 namespace vdif_unpack {
 
+// Bounded aggregate only: no per-packet clocks, samples or histograms.
+struct AtfpTimingAggregate {
+    std::uint64_t samples;
+    std::uint64_t total_ns;
+    std::uint64_t max_ns;
+};
+
 // A synchronous, non-owning view into one consecutive logical group range in
 // the private antenna-major circular payload window. The view is valid only
 // for the duration of the emitter call.

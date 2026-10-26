@@ -57,7 +57,13 @@ def build_config(
     duration_seconds: str = "30.000128",
     cuda_mode: str = "STAGED_PIPELINE",
     inflight_blocks: int = 3,
+    receiver_host: str = "qths1",
 ) -> dict:
+    endpoints = {
+        "qths1": ("174.0.1.111", "98:03:9b:aa:99:d8"),
+        "qths2": ("174.0.1.112", "98:03:9b:aa:96:68"),
+    }
+    destination_ip, destination_mac = endpoints[receiver_host]
     nchan, npol = geometry(product)
     product_module = "power" if product == "power" else "stokes"
     profile_name = f"a469-f{nchan}-p{npol}-b350"
@@ -108,8 +114,8 @@ def build_config(
         },
         "receiver": {
             "device": "mlx5_0",
-            "destination_mac": "98:03:9b:aa:99:d8",
-            "destination_ip": "174.0.1.111",
+            "destination_mac": destination_mac,
+            "destination_ip": destination_ip,
             "destination_port": 1000,
         },
         "processing": {
@@ -149,6 +155,7 @@ def main() -> int:
         default=pathlib.Path(__file__).resolve().parents[1],
     )
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--receiver-host", choices=("qths1", "qths2"), default="qths1")
     parser.add_argument(
         "--product",
         choices=("power", "coherency"),
@@ -201,6 +208,7 @@ def main() -> int:
                 args.duration_seconds,
                 args.cuda_mode,
                 args.inflight_blocks,
+                args.receiver_host,
             ),
             indent=2,
             sort_keys=True,

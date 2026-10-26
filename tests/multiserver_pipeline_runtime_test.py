@@ -880,6 +880,126 @@ class LinuxBoundaryTest(unittest.TestCase):
         self.patch=patch.object(self.platform,'_objects',side_effect=lambda:copy.deepcopy(self.rows))
         self.patch.start();self.addCleanup(self.patch.stop)
 
+    @contextmanager
+    def fake_id_removal(self, *, fail_at=None, retain=False):
+        """Replace BOTH destructive OS boundaries; maintain only the copied table."""
+        calls=[]
+        def remove(kind,identifier,command,*ignored):
+            self.assertEqual(command,0)  # IPC_RMID; never key-based reconnection.
+            keys=[key for key,row in self.rows.items() if key[0]==kind and row[kind+'id']==identifier]
+            self.assertEqual(len(keys),1)
+            calls.append((kind,identifier))
+            if len(calls)==fail_at:return -1
+            if not retain:del self.rows[keys[0]]
+            return 0
+        with patch.object(self.platform.libc,'shmctl',side_effect=lambda *a:remove('shm',*a)), \
+             patch.object(self.platform.libc,'semctl',side_effect=lambda *a:remove('sem',*a)):
+            yield calls
+
+    def test_shm_lock_state_can_change_without_rewriting_captured_identity(self):
+        baseline=copy.deepcopy(self.rows)
+        for captured,current in ((0o666,0o2666),(0o2666,0o666),(0o2666,0o2666),(0o666,0o666)):
+            self.rows=copy.deepcopy(baseline)
+            for key,row in self.rows.items():
+                if key[0]=='shm':row['perms']=captured
+            token=self.platform.capture_ring(self.ring,self.report,self.family)
+            original=copy.deepcopy(token)
+            self.assertEqual(token['objects'][0]['metadata']['perms'],captured)
+            for key,row in self.rows.items():
+                if key[0]=='shm':row['perms']=current
+            with self.subTest(captured=captured,current=current),self.fake_id_removal() as calls:
+                self.assertTrue(self.platform.remove_ring(token))
+                self.assertEqual(len(calls),16)
+                self.assertEqual(self.rows,{})
+                self.assertEqual(token,original)
+
+    def test_present_forbidden_status_bits_reject_even_when_both_snapshots_match(self):
+        baseline=copy.deepcopy(self.rows)
+        for kind in ('shm','sem'):
+            modes=(0o1600,0o3600,0o4600,0o6600)+( (0o2600,) if kind=='sem' else () )
+            for mode in modes:
+                self.rows=copy.deepcopy(baseline)
+                key=next(key for key in self.rows if key[0]==kind)
+                self.rows[key]['perms']=mode
+                token=self.platform.capture_ring(self.ring,self.report,self.family)
+                with self.subTest(kind=kind,mode=mode),self.fake_id_removal() as calls:
+                    self.assertFalse(self.platform.remove_ring(token))
+                    self.assertEqual(calls,[])
+
+    def test_cleanup_rejects_forbidden_mode_on_either_side_and_sem_lock_bits(self):
+        baseline=copy.deepcopy(self.rows)
+        for kind,mode in (('shm',0o1600),('shm',0o4600),('shm',0o6600),
+                          ('sem',0o2600),('sem',0o1600),('sem',0o4600),
+                          ('shm',-1),('shm',True),('sem',True)):
+            for side in ('captured','current'):
+                self.rows=copy.deepcopy(baseline)
+                key=next(key for key in self.rows if key[0]==kind)
+                if side=='captured':self.rows[key]['perms']=mode
+                token=self.platform.capture_ring(self.ring,self.report,self.family)
+                self.rows[key]['perms']=mode if side=='current' else 0o600
+                with self.subTest(kind=kind,mode=mode,side=side),self.fake_id_removal() as calls:
+                    self.assertFalse(self.platform.remove_ring(token))
+                    self.assertEqual(calls,[])
+
+    def test_lock_bit_never_hides_permission_identity_geometry_or_attachment_changes(self):
+        baseline=copy.deepcopy(self.rows)
+        variants=[('shm','key',0x9999),('shm','shmid',999),('shm','ctime',2),
+            ('shm','size',999),('shm','cpid',43),('shm','uid',os.getuid()+1),
+            ('shm','cuid',os.getuid()+1),('shm','perms',0o2666),('shm','nattch',1),
+            ('sem','semid',999),('sem','ctime',2),('sem','nsems',99),
+            ('sem','uid',os.getuid()+1),('sem','cuid',os.getuid()+1),('sem','perms',0o666),
+            ('shm','permission-and-ctime',0o2666)]
+        for kind,field,value in variants:
+            self.rows=copy.deepcopy(baseline)
+            token=self.platform.capture_ring(self.ring,self.report,self.family)
+            for key,row in self.rows.items():
+                if key[0]=='shm':row['perms']|=0o2000
+            key=next(key for key in self.rows if key[0]==kind)
+            if field=='permission-and-ctime':self.rows[key].update(perms=value,ctime=2)
+            else:self.rows[key][field]=value
+            with self.subTest(kind=kind,field=field),self.fake_id_removal() as calls:
+                self.assertFalse(self.platform.remove_ring(token))
+                self.assertEqual(calls,[])
+
+    def test_per_id_recheck_refuses_replacement_attachment_and_flags_after_preflight(self):
+        baseline=copy.deepcopy(self.rows)
+        for field,value in (('shmid',999),('nattch',1),('perms',0o1600),('perms',0o4600)):
+            self.rows=copy.deepcopy(baseline)
+            token=self.platform.capture_ring(self.ring,self.report,self.family)
+            queries=0
+            def query():
+                nonlocal queries
+                queries+=1
+                if queries==2:self.rows[('shm',0x1100)][field]=value
+                return copy.deepcopy(self.rows)
+            with self.subTest(field=field,value=value),patch.object(self.platform,'_objects',side_effect=query), \
+                 self.fake_id_removal() as calls:
+                self.assertFalse(self.platform.remove_ring(token))
+                self.assertEqual(calls,[])
+
+    def test_absent_family_is_clean_and_partial_id_failure_never_claims_success(self):
+        token=self.platform.capture_ring(self.ring,self.report,self.family)
+        baseline=copy.deepcopy(self.rows)
+        self.rows.clear()
+        with self.fake_id_removal() as calls:
+            self.assertTrue(self.platform.remove_ring(token))
+            self.assertEqual(calls,[])
+        self.rows=copy.deepcopy(baseline)
+        with self.fake_id_removal(fail_at=2) as calls:
+            self.assertFalse(self.platform.remove_ring(token))
+            self.assertEqual(len(calls),2)
+            self.assertEqual(len(self.rows),15)
+        # Retry may remove only exact remaining IDs; no stale reconnect at absent key.
+        with self.fake_id_removal() as calls:
+            self.assertTrue(self.platform.remove_ring(token))
+            self.assertEqual(len(calls),15)
+            self.assertEqual(self.rows,{})
+        self.rows=copy.deepcopy(baseline)
+        with self.fake_id_removal(retain=True) as calls:
+            self.assertFalse(self.platform.remove_ring(token))
+            self.assertEqual(len(calls),16)
+            self.assertEqual(len(self.rows),16)  # OS success alone is not final absence.
+
     def test_creator_mismatch_rejected_despite_matching_keys(self):
         self.rows[('shm',0x1100)]['cpid']=43
         with self.assertRaisesRegex(ValueError,'creator'):

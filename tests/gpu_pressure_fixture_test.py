@@ -2,6 +2,7 @@
 """Validate the deterministic production-geometry GPU pressure fixture."""
 
 import json
+import hashlib
 import pathlib
 import struct
 import subprocess
@@ -397,6 +398,37 @@ class GpuPressureFixtureTest(unittest.TestCase):
                 self.assertNotIn(b"STATION_IDS ", header)
                 self.assertIn(b"NANT 469\n", header)
                 self.assertIn(b"POL_LABELS X,Y\n", header)
+
+
+class Task5PowerFixtureHostTest(unittest.TestCase):
+    def test_each_real_receiver_endpoint_preserves_power_fixture_and_weight_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            configs = []
+            for host, ip, mac in (
+                ("qths1", "174.0.1.111", "98:03:9b:aa:99:d8"),
+                ("qths2", "174.0.1.112", "98:03:9b:aa:96:68"),
+            ):
+                output = pathlib.Path(directory) / host
+                completed = subprocess.run([
+                    sys.executable, str(GENERATOR), "--output-dir", str(output),
+                    "--receiver-host", host, "--product", "power",
+                    "--duration-seconds", "59.99616", "--cuda-mode", "STAGED_PIPELINE",
+                    "--inflight-blocks", "3",
+                ], text=True, capture_output=True, check=False)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                config = json.loads((output / "gpu-pressure-a469-f4-p1-b350.json").read_text())
+                self.assertEqual(config["receiver"], {
+                    "device": "mlx5_0", "destination_ip": ip,
+                    "destination_mac": mac, "destination_port": 1000,
+                })
+                # Expected SHA provenance: retained 2026-08-29 test-owner handoff.
+                self.assertEqual(hashlib.sha256((output / "gpu-pressure-f4-p1-a469-b350-i8.npy").read_bytes()).hexdigest(),
+                    "3d911f691103e96c31792e1c64e4d38f89b6e6889dac81ebc32c647dee3d661d")
+                configs.append(config)
+            configs[0]["receiver"] = configs[1]["receiver"]
+            self.assertEqual(configs[0], configs[1])
+            self.assertEqual(configs[0]["observation"]["duration_seconds"], "59.99616")
+            self.assertEqual(configs[0]["processing"]["cuda_pipeline"], {"mode": "STAGED_PIPELINE", "inflight_blocks": 3})
 
 
 if __name__ == "__main__":

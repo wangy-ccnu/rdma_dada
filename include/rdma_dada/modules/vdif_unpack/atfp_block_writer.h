@@ -13,6 +13,10 @@ namespace modules {
 namespace vdif_unpack {
 
 struct AtfpBlockWriterStatistics {
+    bool timing_diagnostics_enabled;
+    AtfpTimingAggregate copy;
+    AtfpTimingAggregate commit;
+    std::uint64_t copy_bytes;
     std::uint64_t acquire_calls;
     std::uint64_t commit_calls;
     std::uint64_t committed_blocks;
@@ -26,7 +30,8 @@ public:
 
     bool Configure(std::uint64_t block_capacity,
                    pipeline::WritableBlockSink* sink,
-                   std::string* error);
+                   std::string* error,
+                   bool timing_diagnostics = false);
     bool Write(const AtfpBlockView& view, std::string* error);
     bool Finish(std::string* error);
     const AtfpBlockWriterStatistics& statistics() const;
@@ -58,7 +63,8 @@ public:
                    pipeline::WritableBlockSink* sink,
                    const std::function<bool(std::uint64_t, std::string*)>&
                        release,
-                   std::string* error);
+                   std::string* error,
+                   bool timing_diagnostics = false);
     bool Enqueue(const AtfpBlockView& view, std::string* error);
     bool Finish(std::string* error);
     void Abort();

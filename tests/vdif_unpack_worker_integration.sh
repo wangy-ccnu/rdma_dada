@@ -308,13 +308,19 @@ PY
 
 run_case() {
     local case_name=$1
+    local timing=${2:-false}
     local case_dir="${test_root}/${case_name}"
+    local diagnostics=()
+    if [[ "${timing}" == true ]]; then
+        diagnostics=(--diagnostics missing-per-second --diagnostics timing)
+    fi
     generate_case "${case_name}"
     create_rings
     dada_dbdisk -k "${compute_key}" -D "${case_dir}/output" -s -W \
         >"${case_dir}/dbdisk.log" 2>&1 &
     reader_pid=$!
     "${worker}" --plan "${case_dir}/artifacts/resolved_observation.json" \
+        --result-json "${case_dir}/worker-result.json" "${diagnostics[@]}" \
         >"${case_dir}/worker.log" 2>&1 &
     worker_pid=$!
     timeout 20 dada_diskdb -k "${raw_key}" -f "${case_dir}/input.dada" -s \
@@ -326,6 +332,31 @@ run_case() {
     wait "${reader_pid}"
     reader_pid=
     verify_case "${case_dir}" "${case_dir}/output" "${case_name}"
+    python3 - "${case_dir}" "${timing}" <<'PY'
+import json
+import pathlib
+import re
+import sys
+case_dir = pathlib.Path(sys.argv[1])
+enabled = sys.argv[2] == "true"
+result = json.loads((case_dir / "worker-result.json").read_text())
+lines = re.findall(r"VDIF unpack timing diagnostics: ([^\r\n]+)",
+                   (case_dir / "worker.log").read_text())
+if len(lines) != 1:
+    raise SystemExit("missing/duplicated timing log snapshot")
+timing = json.loads(lines[0])
+if result["timing_diagnostics"] != timing or timing["enabled"] != enabled:
+    raise SystemExit("timing result/log mismatch")
+if not enabled:
+    if timing != {"enabled": False}:
+        raise SystemExit("disabled diagnostics must not publish fake measurements")
+else:
+    expected_bytes = (case_dir / "expected.bin").stat().st_size
+    if (timing["available"] is not True or timing["writer_copy_bytes"] != expected_bytes
+            or timing["worker_copy_bytes"] + timing["prepare_missing_zero_bytes"] != expected_bytes
+            or timing["writer_copy"]["samples"] != timing["writer_commit"]["samples"]):
+        raise SystemExit("timing byte/block accounting mismatch")
+PY
     destroy_rings
 }
 
@@ -357,9 +388,36 @@ run_continuous_case() {
     destroy_rings
 }
 
+expect_diagnostic_cli() {
+    local accepted=$1
+    local status=0
+    shift
+    "${worker}" --plan "${test_root}/absent.json" "$@" \
+        >"${test_root}/cli.log" 2>&1 || status=$?
+    if [[ "${status}" != 1 ]]; then
+        echo "CLI expected EXIT_FAILURE=1, got ${status}" >&2
+        cat "${test_root}/cli.log" >&2
+        exit 1
+    fi
+    if [[ "${accepted}" == true ]]; then
+        grep -Fx "vdif_unpack_worker: cannot open referenced file: ${test_root}/absent.json" \
+            "${test_root}/cli.log" >/dev/null
+        ! grep -q '^Usage:' "${test_root}/cli.log"
+    else
+        grep -q '^Usage:' "${test_root}/cli.log"
+    fi
+}
+
+expect_diagnostic_cli true --diagnostics timing
+expect_diagnostic_cli true --diagnostics missing-per-second --diagnostics timing
+expect_diagnostic_cli true --diagnostics timing --diagnostics missing-per-second
+expect_diagnostic_cli false --diagnostics timing --diagnostics timing
+expect_diagnostic_cli false --diagnostics missing-per-second --diagnostics missing-per-second
+expect_diagnostic_cli false --diagnostics unknown
+expect_diagnostic_cli false --diagnostics
 run_case full
-run_case partial
-run_case missing-group
+run_case partial true
+run_case missing-group true
 run_continuous_case
 expect_worker_rejection config-id-mismatch 160 32 \
     "raw header CONFIG_ID conflicts with configuration" true

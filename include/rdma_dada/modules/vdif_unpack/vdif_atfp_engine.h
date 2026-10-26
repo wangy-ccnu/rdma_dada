@@ -15,7 +15,26 @@ namespace rdma_dada {
 namespace modules {
 namespace vdif_unpack {
 
+struct VdifAtfpWorkerTiming {
+    int cpu;
+    AtfpTimingAggregate parse;
+    AtfpTimingAggregate copy;
+    std::uint64_t copy_bytes;
+};
+
 struct VdifAtfpStatistics {
+    bool timing_diagnostics_enabled;
+    AtfpTimingAggregate worker_parse;
+    AtfpTimingAggregate worker_copy;
+    AtfpTimingAggregate parse_workers;
+    AtfpTimingAggregate copy_workers;
+    AtfpTimingAggregate prepare_missing;
+    AtfpTimingAggregate lease_wait;
+    std::uint64_t worker_copy_bytes;
+    std::uint64_t prepare_missing_zero_calls;
+    std::uint64_t prepare_missing_zero_bytes;
+    // Indexed in the configured parser-worker order; cpu=-1 means unpinned.
+    std::vector<VdifAtfpWorkerTiming> workers;
     std::uint64_t received_records;
     std::uint64_t accepted_packets;
     std::uint64_t invalid_header_packets;
@@ -96,6 +115,11 @@ public:
                    const VdifUnpackLayout& layout,
                    const VdifTimeline& timeline,
                    std::string* error);
+    bool BeginTransfer(const VdifTimeline& timeline,
+                       bool collect_missing_per_second,
+                       bool discard_before_timeline_start,
+                       bool timing_diagnostics,
+                       std::string* error);
     bool ConsumeRawBlock(const std::uint8_t* data,
                          std::uint64_t size,
                          std::uint64_t raw_block_sequence,
@@ -109,6 +133,8 @@ public:
     bool Finish(const VdifAtfpBlockEmitter& emit, std::string* error);
     bool FinishAsync(const VdifAtfpBlockEmitter& emit, std::string* error);
     bool ReleasePublishedBlock(std::uint64_t lease_id, std::string* error);
+    // Coordinator-owned snapshot only: call between Consume/Finish calls,
+    // never concurrently with them. Worker totals are derived idempotently.
     const VdifAtfpStatistics& statistics() const;
     bool prepared() const;
     std::uint64_t prepared_window_bytes() const;

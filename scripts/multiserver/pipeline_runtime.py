@@ -195,6 +195,18 @@ class LinuxPlatform:
         fields += ('size', 'cpid') if kind == 'shm' else ('nsems',)
         return {k: row[k] for k in fields}
 
+    @classmethod
+    def _matches_cleanup(cls, kind, row, expected):
+        actual = cls._fingerprint(kind, row)
+        # Linux SHM_LOCKED is mutable lock state, not an access permission.
+        # SHM_DEST and all other high bits remain forbidden, including in tokens.
+        allowed = 0o2777 if kind == 'shm' else 0o777
+        if any(type(mode) is not int or mode < 0 or mode & ~allowed
+               for mode in (actual['perms'], expected.get('perms'))):
+            return False
+        return (dict(actual, perms=actual['perms'] & 0o777) ==
+                dict(expected, perms=expected['perms'] & 0o777))
+
     def capture_ring(self, ring, report, footprint):
         if report['state'] != 'EXITED' or report['returncode'] != 0:
             raise ValueError('ring creation not authoritative')
@@ -218,7 +230,7 @@ class LinuxPlatform:
         for item in token['objects']:
             kind,expected=item['kind'],item['metadata']
             row=objects.get((kind,expected['key']))
-            if row is not None and (self._fingerprint(kind,row)!=expected or
+            if row is not None and (not self._matches_cleanup(kind,row,expected) or
                                     (kind=='shm' and row['nattch']!=0)):
                 return False
         for item in token['objects']:
@@ -226,7 +238,7 @@ class LinuxPlatform:
             row = self._objects().get((kind, expected['key']))
             if row is None:
                 continue
-            if self._fingerprint(kind, row) != expected:
+            if not self._matches_cleanup(kind, row, expected):
                 return False
             if kind == 'shm':
                 if row['nattch'] != 0:

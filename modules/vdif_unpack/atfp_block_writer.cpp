@@ -24,6 +24,16 @@ bool Fail(const std::string& message, std::string* error) {
     return false;
 }
 
+void RecordTiming(AtfpTimingAggregate* aggregate,
+                  std::chrono::steady_clock::time_point begin) {
+    const std::uint64_t ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - begin).count());
+    ++aggregate->samples;
+    aggregate->total_ns += ns;
+    aggregate->max_ns = std::max(aggregate->max_ns, ns);
+}
+
 bool CheckedMultiply(std::uint64_t left, std::uint64_t right,
                      std::uint64_t* result) {
     if (!result ||
@@ -43,7 +53,7 @@ AtfpBlockWriter::AtfpBlockWriter()
 
 bool AtfpBlockWriter::Configure(std::uint64_t block_capacity,
                                 pipeline::WritableBlockSink* sink,
-                                std::string* error) {
+                                std::string* error, bool timing_diagnostics) {
     if (configured_ && !finished_)
         return Fail("cannot reconfigure an active ATFP block writer", error);
     if (!sink) return Fail("ATFP block sink pointer is null", error);
@@ -57,6 +67,7 @@ bool AtfpBlockWriter::Configure(std::uint64_t block_capacity,
     finished_ = false;
     failed_ = false;
     statistics_ = AtfpBlockWriterStatistics();
+    statistics_.timing_diagnostics_enabled = timing_diagnostics;
     return true;
 }
 
@@ -121,6 +132,9 @@ bool AtfpBlockWriter::Write(const AtfpBlockView& view,
                     error);
     }
 
+    std::chrono::steady_clock::time_point copy_begin;
+    if (statistics_.timing_diagnostics_enabled)
+        copy_begin = std::chrono::steady_clock::now();
     for (std::uint32_t antenna = 0; antenna < view.nant; ++antenna) {
         const std::uint8_t* source_plane =
             view.window_data +
@@ -138,8 +152,18 @@ bool AtfpBlockWriter::Write(const AtfpBlockView& view,
         }
     }
 
+    if (statistics_.timing_diagnostics_enabled) {
+        RecordTiming(&statistics_.copy, copy_begin);
+        statistics_.copy_bytes += output_bytes;
+    }
+    std::chrono::steady_clock::time_point commit_begin;
+    if (statistics_.timing_diagnostics_enabled)
+        commit_begin = std::chrono::steady_clock::now();
     ++statistics_.commit_calls;
-    if (!sink_->Commit(output_bytes, error)) {
+    const bool committed = sink_->Commit(output_bytes, error);
+    if (statistics_.timing_diagnostics_enabled)
+        RecordTiming(&statistics_.commit, commit_begin);
+    if (!committed) {
         failed_ = true;
         return false;
     }
@@ -249,12 +273,13 @@ bool AsyncAtfpBlockWriter::Configure(
     std::uint64_t block_capacity, std::uint64_t queue_capacity,
     int writer_cpu, pipeline::WritableBlockSink* sink,
     const std::function<bool(std::uint64_t, std::string*)>& release,
-    std::string* error) {
+    std::string* error, bool timing_diagnostics) {
     if (impl_->configured && !impl_->finished)
         return Fail("cannot reconfigure an active async ATFP writer", error);
     if (queue_capacity == 0U || !release)
         return Fail("async ATFP queue and release callback are required", error);
-    if (!impl_->writer.Configure(block_capacity, sink, error)) return false;
+    if (!impl_->writer.Configure(block_capacity, sink, error,
+                                 timing_diagnostics)) return false;
     impl_->queue_capacity = queue_capacity;
     impl_->writer_cpu = writer_cpu;
     impl_->release = release;
