@@ -4,6 +4,130 @@ Coordinator: 多服务器同步开发 (`01a090fd-55d8-7b83-9ea1-1a53eaa1b952`).
 Branch: `codex/multi-server-observation`. Updated: 2026-10-15.
 Procedure: [delegated development](../agents/delegated-development.md).
 
+## Direct compute window (2026-10-25)
+
+New isolated branch `codex/unpack-direct-compute-window`, worktree
+`/Users/ywang/.codex/worktrees/unpack-direct-compute-window/rdma_dada`.
+Coordinator for this section: 模块开发 (`019fbaf1-006f-7970-8566-5d3d51086698`).
+The header and older entries above/below describe the inherited feature history;
+their retained `.staging` evidence stays in the original multi-server worktree.
+
+Performance follow-up authorized on 2026-10-25: qths2, direct-compute-ring/48,
+A469/F4/P1, nominal30G (30.2505Gbps UDP target), preparation1s,
+**warmup0/measured3,60s each**, unpack/dbnull only. Task4 minimally integrates
+the formal runner and original lifecycle-result evidence without changing data
+algorithms. The new direct test path reuses creator-bound SysV-token/object-ID
+cleanup; an inherited allocator ownership defect in the old default test path
+remains separately documented, not repaired by retries. Current follow-up state:
+`RUNNER_SERVER_VERIFIED / QTHS2_30G_PRODUCT_FAIL / CLEANUP_PASS`. Two scoped review
+rounds addressed post-stop evidence retention and authoritative child termination;
+coordinator independently passed18 direct/ownership/stop-gate tests. Server
+controller186 tests x3 and preflight passed; measured01 failed formal packet
+closure by3,975,190 packets, measured02/03 not started, no retry. Native direct
+allocation/child-stop/object-ID cleanup were exercised and confirmed; no stable
+30G throughput acceptance. See [authoritative functional/performance record](unpack-direct-compute-window-20261025.md#qths2-a46930g-unpack-only-attempt-2026-10-26).
+No GPU/output,
+extra baseline campaign or result promotion was part of that test. The later
+user-authorized scoped Git integration below is separate from runtime acceptance.
+
+Minimum copy-mechanism follow-up (2026-10-26): isolated qths2 libc4096B memcpy
+versus SSE2 NT, raw16/compute48, four workers and NUMA1; no product/RDMA/ring/GPU
+flow changes. After retaining one rejected2s PMU window, the unchanged diagnostic
+passed3x5s per mode, byte closure,100% counter coverage/window gates and cleanup.
+Coordinator independently checked12 PMU hashes/reparses and6 native hashes.
+Copy rate5.9344→7.8114GB/s; normalized DRAM traffic-29.79%, RFO-99.90%.
+State at diagnostic completion:`COPY_MECHANISM_CONFIRMED / PRODUCT_NT_NOT_IMPLEMENTED`.
+This does not overturn the live30G failure or prove its sole root cause.
+See the [diagnostic record](unpack-direct-compute-window-20261025.md#qths2-non-temporal-copy-mechanism-diagnostic-2026-10-26)
+and this worktree's`.staging/nt-copy-confirmation-20261026/adjudication.json`.
+
+Variable-payload NT integration authorized2026-10-26: implemented opt-in
+`--copy-mode non-temporal` for direct-compute-ring and controller
+`--unpack-copy-mode`, retaining default`memcpy` and all reorder/missing/single
+publisher rules. Runtime payload length is not fixed4096: full aligned64B
+destination lines use NT, cached prefixes/tails stay inside that payload;
+worker-local fences precede completion. Additive mode/byte/fence evidence is
+retained through ready, final result and compact artifacts. Portable focused
+7/7 and controller192 tests pass; qths2 six registered native gates each x3
+and24 real-IPC cases also pass, including4096/4104B and actual native NT.
+Independent complete-increment review found0Critical/0Important; a bounded
+3-file closing wave added actual NT pressure-prefix publication coverage and
+typed malformed-JSON compaction retention. Scoped re-review addressed both
+findings, SPEC/QUALITY PASS, no new findings. Source implementation is reviewed.
+Plan:[variable-payload NT](../superpowers/plans/2026-10-26-unpack-non-temporal-copy.md).
+State:`NT_VARIABLE_PAYLOAD_ACCEPTED / QTHS2_30G_3X_PASS / CLEANUP_PASS`.
+Frozen tested manifest df7c8760... verified305/305 on four hosts; fresh build
+/home/user/wy/build-unpack-nt-copy-20261026. Formal suite
+unpack-30.2505Gbps-60s-20261026T103504Z, prep1s/60s/warmup0/measured3,
+three PASS/cleanupPASS. Each receiver55873377/formalunpack54957420, all469
+complete, missing/late/duplicate0, physical NIC discards0, NT225105592320B,
+cached0; P95 service10.96/10.97/10.97ms versus13.312ms arrival interval.
+Coordinator independently checked10 manifest files,75 embedded raw/SHA
+artifacts, native gate logs and24 IPC mode/byte contracts. Raw kernel sysfs
+rx_dropped106/run is separately retained, not conflated with physical discard
+or the closed verbs flow. Original failed memcpy suite is unchanged; no
+additional network/GPU campaign, result promotion, commit/push/merge occurred.
+See the [final follow-up record](unpack-direct-compute-window-20261025.md#variable-payload-nt-integration-follow-up-2026-10-26).
+
+Git integration authorized2026-10-26: target`codex/multi-server-observation`.
+Scoped code commits are`b1de355`(required diagnostics/cleanup),`9766d89`
+(direct48),`8bdcb01`(variable-payload NT); the clean code snapshot passed
+all67 portable CTests including UDP loopback. Independent review matched21
+direct/NT source/test identities to the server freeze. Versioned test summary
+and byte-identical tested manifest are respectively
+`docs/control/evidence/unpack-nt-acceptance-20261026.json` and
+`docs/control/manifests/unpack-nt-tested-source-20261026.sha256`.
+Unrelated multi-server campaign/processed-output WIP and historic deletions
+are preserved uncommitted, not silently folded into this integration.
+No`pipeline-architecture`change or automatic push is authorized.
+
+Implementation task **Unpack 48-block direct compute window**
+(`01a171de-3485-7dc0-935d-019acd94e70d`), gpt-6.1-sol/high, has been created
+successfully and has reported read-only preparation complete. State:
+`FUNCTIONAL_ACCEPTED / AWAITING_USER_GIT_DECISION`; user explicitly confirmed
+the written plan on 2026-10-25. Task1 portable storage and Task2 opt-in PSRDADA
+worker integration are implemented and independently reviewed. Fix rounds
+addressed uncertain external ownership, bounded test termination and an IPC
+helper's undeclared include dependency. The test runner now selects4 observed
+allowed CPUs for2 parser workers, with early ENV_BLOCKED if unavailable.
+Affected native tests, sanitizer checks and10 fixture/policy tests pass locally;
+the inherited whole-suite missing-evidence failure remains recorded, not silently
+repaired. Linux linking, actual CLI and real IPC/FIFO/EOD/cancel/stall/cleanup
+passed on qths1 and qths2 for frozen source c971af53…:4 registered gates x3 and
+39/39 tiny IPC cases perhost, each with confirmed cleanup. Final source review
+found no Critical/Important; a single closing wave replaced two native CPU maps
+with observed affinity and restored direct missing-per-second output. Its local
+native/policy checks pass; frozen source0297d2bb… then passed the2 changed gates
+x3 and13 diagnostic IPC cases perhost, each cleanup confirmed. Source review and
+its single scoped fix re-review both approve; both Minor findings are addressed.
+No30G, GPU or production-size allocation acceptance is claimed. Full identities,
+case boundaries and preserved artifacts are in the
+[functional acceptance record](unpack-direct-compute-window-20261025.md).
+Progress/review evidence is tracked in this plan's ignored
+`.superpowers/sdd/2026-10-25-unpack-direct-compute-window/` workspace.
+Read-only builder review found two lifecycle ambiguities; the plan now explicitly
+reuses existing fail-stop/owner-cleanup and supervisor deadlines. Re-review found
+no important unanswered design questions. Implementation has also read the plan
+and confirmed the storage/barrier/tail constraints while remaining read-only.
+One bounded deliverable owns engine storage, worker multi-block sink/CLI,
+minimal build wiring, unit/integration tests and module documentation. Parent
+coordinator owns this plan/ledger, independent review and the later handoff to
+GPU服务器代码测试. No other implementation writer is assigned.
+
+Source dependency: feature HEAD `9b75c342828c5a8e89011422354186af3646da23`
+plus the complete inherited working source. A no-change rsync dry run and
+matching inherited tracked diff SHA confirmed the transfer. Frozen base and
+patch are retained in `.staging/direct-compute-development/`; identities and
+full constraints are in the [implementation plan](../superpowers/plans/2026-10-25-unpack-direct-compute-window.md).
+
+Approved scope: 48 physical compute blocks, single unpack process/multiple
+workers, old window-copy path retained, logical window33/horizon416 and Station
+watermark unchanged. Reuse the coordinator's accepted/duplicate state and
+parallel parse/copy completion barrier. No receiver/GPU algorithm, published
+data format, paper, old results or accepted baseline modification.
+No source sync, remote execution, commit, push or merge has been performed.
+
+
 ## Current acceptance: MS-07b/c and I1
 
 **ACCEPTED_BUILD_AND_NO_DATAFLOW_GATES**, confirmed by the user on 2026-10-15.

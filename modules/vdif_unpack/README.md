@@ -1,5 +1,25 @@
 # vdif_unpack
 
+Payload copy defaults to `memcpy`. Before `Prepare`,
+`ConfigureCopyMode(PayloadCopyMode::NonTemporal, ...)` opts into x86-64 SSE2
+streaming stores and requires a direct compute store. Unsupported platforms
+reject the request; they do not select a hidden fallback. No global ISA flag
+or libc setting changes.
+
+Copy spans use the runtime packet payload size, not a fixed 4096-byte shape.
+Only complete destination-aligned 64-byte cache lines inside each accepted
+payload use NT stores. Prefix/tail bytes use cached copies, and the source may
+be unaligned. Each worker fences its own pending stores once per copy phase,
+before the completion barrier and before its copy timer stops. An idempotent
+RAII finish also fences on unwind. No intermediate payload buffer is added.
+
+`statistics().payload_copy` always reports `nt_bytes`, `cached_bytes` and
+`store_fence_count`, including when timing is off; the two byte counts sum to
+actual accepted payload-copy bytes. A tiny span may have no NT body or fence.
+The chosen hybrid policy remains `non-temporal` even when all bytes of a tiny
+span are cached. Fence counts depend on active worker phases, not emitted
+blocks. Missing-data zero fill is separate from payload-copy accounting.
+
 Host-side unpack boundary that validates raw Project VDIF records, removes the
 fixed 32-byte header, aggregates Station IDs, and converts per-Station TFP
 payloads into payload-only, block-scoped ATFP compute blocks. The wire contract
@@ -62,3 +82,15 @@ CPU correctness uses deterministic `SyntheticVdifSource` arrival profiles and
 independent byte-level golden data. PSRDADA lifecycle and affinity are composed
 by `apps/vdif_unpack_worker`; process and ring boundaries are described in
 [the data-plane architecture](../../doc/PIPELINE_ARCHITECTURE.md).
+
+The worker also exposes experimental `--payload-storage direct-compute-ring`.
+It uses the same parser/coordinator bitmap, finality and copy barriers with
+tokenized unpublished compute destinations. The old window-copy mode stays
+default. Direct mode requires configured and actual compute48, retains the
+logical window/horizon, allocates no private payload window, and publishes a
+compact tail. Unknown acquisition survives errors until proven owner cleanup;
+installed ipcio provides no safe discard operation. See the worker README for
+fail-stop behavior and memory budget. The2026-10-25 two-host tiny-IPC functional
+gate and diagnostic closeout passed; production allocation/GPU/30G throughput
+remain untested. See the [functional evidence](../../docs/control/unpack-direct-compute-window-20261025.md)
+for exact identities, repetitions and limits; this is not full telemetry parity.

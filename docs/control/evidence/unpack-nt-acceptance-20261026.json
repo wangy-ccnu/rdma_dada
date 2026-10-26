@@ -1,0 +1,195 @@
+{
+  "CLEANUP_RESULT": "PASS",
+  "TEST_RESULT": "PASS",
+  "build": {
+    "binaries": [
+      {
+        "bytes": 712864,
+        "path": "/home/user/wy/build-unpack-nt-copy-20261026/observation_config_compile",
+        "sha256": "aade17f0675ab1c0baf68b3c007725e410a6f13869a7689b13de3d9281ec8823"
+      },
+      {
+        "bytes": 779000,
+        "path": "/home/user/wy/build-unpack-nt-copy-20261026/rdma2dada",
+        "sha256": "3f335a3c7406ea4b71c487ee3ad5b460414ea8b20a13eb0a6c1e4c4ab0f9f40f"
+      },
+      {
+        "bytes": 625440,
+        "path": "/home/user/wy/build-unpack-nt-copy-20261026/vdif_unpack_worker",
+        "sha256": "bdbbf9879b93a834401bd986ef8eb6f8d37adfc79045e0f7178ffce73b7e4fd1"
+      },
+      {
+        "bytes": 24344,
+        "path": "/home/user/wy/build-unpack-nt-copy-20261026/unpack_payload_copy_test",
+        "sha256": "299d12d7c2ffd0dc46fa291060dc8752f52b6a66100cd2e074eee024c2f4becb"
+      },
+      {
+        "bytes": 347736,
+        "path": "/home/user/wy/build-unpack-nt-copy-20261026/vdif_atfp_engine_test",
+        "sha256": "533260dce85f1473a2a7bbe8f4d7bcdd71d25092e49612d5dd009f6d1cbabe54"
+      },
+      {
+        "bytes": 167192,
+        "path": "/home/user/wy/build-unpack-nt-copy-20261026/direct_compute_ring_store_test",
+        "sha256": "7690b375b4abf8a6acbae2be0f0268f0a7deab67da9874c8a83fcb359a079edb"
+      },
+      {
+        "bytes": 28272,
+        "path": "/home/user/wy/build-unpack-nt-copy-20261026/direct_compute_ipc_fixture",
+        "sha256": "5ebe4b61d653cb30f3b5cd797eac8ae50e6dce8a0b80f7d7b7a2342646f2ab61"
+      },
+      {
+        "bytes": 16720,
+        "path": "/home/user/wy/build-unpack-nt-copy-20261026/psrdada_ipc_layout_probe",
+        "sha256": "a8c6fcded0d430683ca2b7f1d0aae84a7d433b8f5faf3cf860490b5d4ec14cf6"
+      }
+    ],
+    "directory": "/home/user/wy/build-unpack-nt-copy-20261026"
+  },
+  "coordinator_verification": {
+    "VERIFICATION_RESULT": "PASS",
+    "embedded_artifacts_verified": 75,
+    "final_residue_check": "four hosts task-process-free; no unknown IPC touched; qths2 capability absent",
+    "gate_report_sha256": "b685560a040b24a3407fb2883f17fbee64b19d8732b19df14f9da8eefecebc84",
+    "limitations": [
+      "Only compact and embedded byte/hash/contracts audited locally; no remote dataflow rerun.",
+      "Kernel sysfs rx_dropped is retained separately and not conflated with physical discards or closed verbs-flow packet counts."
+    ],
+    "manifest_entries": 10,
+    "manifest_sha256": "53062da3929e725f6534c78e91ba24afce04bee1b862d9c3bfbe6a85dfa3db5b",
+    "native_gates": "six registered tests repeated three times; controller192x3; x86 native NT",
+    "runs": [
+      {
+        "copy_phase_mean_ms": 8.680097647174339,
+        "fences": 18034,
+        "kernel_rx_dropped_delta": 106,
+        "missing": 0,
+        "nic_physical_discards": 0,
+        "nt_bytes": 225105592320,
+        "rate_gbps": 30.248563933,
+        "receiver": 55873377,
+        "reservation_hwm": 3,
+        "run_id": "measured-01",
+        "service_p50_ms": 10.65,
+        "service_p95_ms": 10.96,
+        "unpack": 54957420
+      },
+      {
+        "copy_phase_mean_ms": 8.667601833515166,
+        "fences": 18035,
+        "kernel_rx_dropped_delta": 106,
+        "missing": 0,
+        "nic_physical_discards": 0,
+        "nt_bytes": 225105592320,
+        "rate_gbps": 30.248563933,
+        "receiver": 55873377,
+        "reservation_hwm": 3,
+        "run_id": "measured-02",
+        "service_p50_ms": 10.71,
+        "service_p95_ms": 10.97,
+        "unpack": 54957420
+      },
+      {
+        "copy_phase_mean_ms": 8.651640975998255,
+        "fences": 18035,
+        "kernel_rx_dropped_delta": 106,
+        "missing": 0,
+        "nic_physical_discards": 0,
+        "nt_bytes": 225105592320,
+        "rate_gbps": 30.248563939,
+        "receiver": 55873377,
+        "reservation_hwm": 4,
+        "run_id": "measured-03",
+        "service_p50_ms": 10.7,
+        "service_p95_ms": 10.97,
+        "unpack": 54957420
+      }
+    ],
+    "server_acceptance_sha256": "a5063d868b2c638f2c8fac5c01215122ba16162564cde45aee75e60c5b8b8cb4",
+    "suite": "/Users/ywang/.codex/worktrees/unpack-direct-compute-window/rdma_dada/.staging/nt-product-development-20261026/server-results/unpack-30.2505Gbps-60s-20261026T103504Z",
+    "summary_sha256": "6237e9323f7d85def493904c71940a1cad09c7e6f2a6e3bf44656a3f285fbcfe",
+    "tiny_ipc_runs": 24,
+    "tiny_ipc_sha256": "8c97aa8c9461e4b36e03852b45283abe3675587eb3144be639a0e5032b056a10"
+  },
+  "integration": {
+    "clean_snapshot_portable_ctest": {
+      "failed": 0,
+      "includes_udp_loopback": true,
+      "passed": 67,
+      "seconds": 116.72,
+      "tests": 67
+    },
+    "cmake_difference_from_tested_tree": "Only unrelated, uncommitted campaign_fixture registration excluded.",
+    "code_commits": [
+      "8bdcb0105f406e5701e480276f6e45a07cbd5b77 feat(unpack): add variable-payload non-temporal copying",
+      "9766d89041d26832420e1d57748439ca26ec662e feat(unpack): add direct compute-ring window storage",
+      "b1de3552ec323635733dded73d228afdfa1df292 feat(unpack): add timing and memory-path diagnostics"
+    ],
+    "critical_direct_nt_source_files_matched_to_tested_freeze": 21,
+    "excluded_wip": "Processed-output/campaign work and historic cleanup remain uncommitted and preserved.",
+    "target_branch": "codex/multi-server-observation",
+    "tested_identity_scope": "Formal runtime freeze predates these commits; original compact suite is unchanged."
+  },
+  "remote_suite": "/home/user/wy/task5-unpack-nt-copy-results-20261026/qths2/performance/unpack-30.2505Gbps-60s-20261026T103504Z",
+  "request": {
+    "aggregate_gbps": 30.2505,
+    "baseline_profile_path": "/home/user/wy/rdma_dada/config/testing/profiles/qths1-unpack-30p2505gbps-60s-a469-v1.json",
+    "baseline_profile_sha256": "f25d3a017d10544fc8b84303b9cf7778b50d2828237618894dd97b4a51db3a5f",
+    "batch_packets": 16,
+    "compute_consumer": "dbnull",
+    "duration_seconds": 60,
+    "experiment_name": "direct-compute-ring48-nt-qths2-v1",
+    "gpu_worker_cpu": null,
+    "ingress_numa_node": null,
+    "missing_wait_ms": 200,
+    "numa_node": 1,
+    "pipeline_profiler": "none",
+    "pipeline_stage": "unpack",
+    "processing_numa_node": null,
+    "receiver_host": "qths2",
+    "receiver_poll_batch": 32,
+    "receiver_poll_cpu": 13,
+    "receiver_wr_num": 1024,
+    "sender_source_port": null,
+    "sender_source_port_101": 45871,
+    "sender_source_port_102": 55871,
+    "sink_cpu_list": "20",
+    "start_lead_seconds": 180,
+    "station_id": null,
+    "station_skew_reserve_ms": 200,
+    "unpack_copy_mode": "non-temporal",
+    "unpack_missing_per_second": true,
+    "unpack_payload_storage": "direct-compute-ring",
+    "unpack_start_delay_seconds": 1,
+    "unpack_timing_diagnostics": true,
+    "worker_cpu_list": "14,15,16,17,18,19"
+  },
+  "schema_version": 1,
+  "server_acceptance_sha256": "a5063d868b2c638f2c8fac5c01215122ba16162564cde45aee75e60c5b8b8cb4",
+  "source": {
+    "branch": "codex/unpack-direct-compute-window",
+    "canonical": "/home/user/wy/rdma_dada",
+    "entries": 305,
+    "handoff_HEAD": "9b75c342 + inherited dirty (provided, no server Git)",
+    "local_verification": {
+      "exit_code": 0,
+      "verified": 305
+    },
+    "manifest": "config/testing/multiserver-source-manifest.sha256",
+    "manifest_sha256": "df7c87603a0adc244a886fc8dc2af252f1efeccc814e75579f362d5a49d4ee7f",
+    "worktree": "/Users/ywang/.codex/worktrees/unpack-direct-compute-window/rdma_dada"
+  },
+  "suite_manifest_sha256": "53062da3929e725f6534c78e91ba24afce04bee1b862d9c3bfbe6a85dfa3db5b",
+  "task": "Variable-payload non-temporal unpack integration / qths2 30G",
+  "tested_manifest": "docs/control/manifests/unpack-nt-tested-source-20261026.sha256",
+  "warnings": [
+    "User explicitly authorized warmup0 measured3 rather than defaultwarmup1+3; do not relabel campaign.",
+    "Actual rate from sum of sender actual_payload_gbps, not request30.2505/plan. Raw children lifecycle elapsed includes180s lead and is not a60s throughput denominator.",
+    "Each successful receiver log retains Failed to destroy CQ / Failed to deallocate PD teardown warnings. Exact receiver binary equals prior build; receiver exit0 and no process/IPC/capability residue. Warnings not silently removed and not classified as a new count failure.",
+    "Each cleanup retains9 optional non-topology/legacy-marker SCP missing diagnostics; primary cleanup.errors=[] and original run JSON preserved. Do not treat nonexistent GPU/output artifacts as leaked resources.",
+    "sysfs rx_dropped is106 in each run; its source is UNKNOWN. Exact required records close and physical NIC rx_discards_phy/rx_prio0_discards=0. Do not rewrite106 to zero or attribute it to this stream or background without evidence.",
+    "Direct lifecycle schema1 old-only classification and async writer queue metrics are explicitly UNAVAILABLE, not fabricated. Direct has coordinator14 and four workers15-18; CPU19 is unused placeholder.",
+    "Accepted output includes4506full blocks plus24-group tail, total4507/225105592320B, not4507full-block bytes. Fence counts observed18034/18035/18035, not assumed4xblocks.",
+    "Native worker sum copy service is overlapping worker service, not elapsed stage time or DRAM bandwidth. Report raw-stage histogram and low-overhead timings with their actual denominators."
+  ]
+}
