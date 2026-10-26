@@ -120,9 +120,7 @@ direct 不输出虚构的 writer-copy 时间。
 预检完整 IPC key family、一次性 exclusive create、记录 creator-bound object ID，
 清理仅使用匹配 fingerprint 的 IDs；不调用 `dada_db -d` 或 persistence `-w`。
 正常 full/partial/missing/连续双 transfer 与 direct 的容量拒绝、取消、非法 raw tail、
-consumer stall 分别检查，默认每项三轮。结果保留在指定 output directory 的 suite/run
-JSON 和原始日志。macOS 的 portable/fake 测试及语法检查不代表真实 IPC PASS。
-2026-10-25 已完成 qths1/qths2 小规模真实 IPC 验收：核心每机39例（三轮），最终诊断
-补验每机13例（单轮），全部用例与独立清理断言通过。`missing-per-second` 在两模式中
-均已验证；direct 的其他分类遥测不承诺与旧日志逐字段等价。生产尺寸分配、GPU注册和
-30G性能未测试。身份、重复次数和权威工件见[功能验收记录](../../docs/control/unpack-direct-compute-window-20261025.md)。
+consumer stall 分别检查，默认每项三轮。结果在指定 output directory；验收后只保留
+必要的紧凑证据。macOS portable/fake 测试不代表真实 IPC PASS。
+两机小规模 IPC 与 qths2 NT/direct48 unpack-only 30G 已验收；GPU持块、最大速率和
+完整旧路径遥测对等不在此结论内。参数与限制见[机器结果](../../docs/control/evidence/unpack-nt-acceptance-20261026.json)。

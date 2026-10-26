@@ -90,7 +90,7 @@ default. Direct mode requires configured and actual compute48, retains the
 logical window/horizon, allocates no private payload window, and publishes a
 compact tail. Unknown acquisition survives errors until proven owner cleanup;
 installed ipcio provides no safe discard operation. See the worker README for
-fail-stop behavior and memory budget. The2026-10-25 two-host tiny-IPC functional
-gate and diagnostic closeout passed; production allocation/GPU/30G throughput
-remain untested. See the [functional evidence](../../docs/control/unpack-direct-compute-window-20261025.md)
-for exact identities, repetitions and limits; this is not full telemetry parity.
+fail-stop behavior and memory budget. Two-host tiny IPC and qths2 NT/direct48
+unpack-only30G passed; GPU-held-buffer behavior, maximum rate and full legacy
+telemetry parity are not established. Exact scope and identities are in the
+[machine-readable result](../../docs/control/evidence/unpack-nt-acceptance-20261026.json).

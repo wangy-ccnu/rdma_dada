@@ -8,9 +8,6 @@
 - [配置指南](docs/control/configuration.md)：全局观测、部署、资源清单、权重切片与实例 bundle。
 - [控制接口](docs/control/lifecycle.md)：持久状态、启停、故障隔离和 SSH transport。
 - [项目状态](docs/PROJECT_STATUS.md)：已验收范围与下一步。
-- [任务台账](docs/control/task-ledger.md)：任务身份和验收证据。
-- [系统设计](docs/superpowers/specs/2026-09-12-multi-server-observation-design.md)：多服务器需求与边界。
-- [路线图](docs/superpowers/plans/2026-09-12-multi-server-control-roadmap.md)：实施顺序及分支、服务器隔离。
 
 ## 数据契约与验证
 

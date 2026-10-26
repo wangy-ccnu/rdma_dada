@@ -361,66 +361,20 @@ loss. This transport does not supply host deduplication or a production
 supervisor; those are MS-07b dependencies. It makes no observation/ring/GPU
 operations itself and does not establish disconnect survival.
 
-Local development checks (no actual SSH):
-
-```bash
-python3 -B -m unittest discover -s tests -p multiserver_transport_test.py -v
-python3 -B -m unittest discover -s tests -p multiserver_controller_test.py -v
-python3 -B -m unittest discover -s tests -p multiserver_store_test.py -v
-/opt/homebrew/bin/cmake -S . -B /tmp/rdma-ms07a-offline \
-  -DBUILD_TESTING=ON -DBUILD_RDMA_PIPELINE=OFF -DUSE_CUDA=OFF \
-  -DBUILD_SSD_BENCHMARK=OFF
-/opt/homebrew/bin/ctest --test-dir /tmp/rdma-ms07a-offline \
-  -R '^multiserver_(store|controller|transport)_test$' \
-  --no-tests=error --output-on-failure
-```
-
-The tests substitute only the SSH launch boundary, exercising real local Python
-children for JSON, output bounds, blocked stdin, timeout and exit. Each local
-child must be reaped with closed pipes. Controller integration uses a real
-SQLite store, the existing stateful host double and the real transport to lose
-replies after simulated application, then reopen/reconcile without replay.
-Local PASS is development evidence, not a replacement for server gates.
-
-The server test owner synchronizes the frozen source, including
-`tests/fixtures/multiserver_transport_peer.py`, to the feature mirror on HF and
-qths1. Run the affected registered tests three clean times using the observed
-Linux CMake/CTest pair `/home/user/wy/tools/cmake-3.31.12/bin/{cmake,ctest}`.
-Then run this opt-in probe **on HF**, using the existing verified known-hosts
-file (adjust its absolute path if Phase 0's SSH configuration uses another):
-
-```bash
-cd /home/user/wy/rdma_dada-multiserver
-/usr/bin/python3 -B tests/multiserver_transport_test.py --remote-probe \
-  --ssh-path /usr/bin/ssh --ssh-host qths1 --python-path /usr/bin/python3 \
-  --host-entrypoint /home/user/wy/rdma_dada-multiserver/tests/fixtures/multiserver_transport_peer.py \
-  --known-hosts-file /home/user/.ssh/known_hosts --timeout-seconds 10
-```
-
-The version1 peer echoes a Unicode/metacharacter JSON object, then the probe
-sends a second JSON object selecting a deterministic exit7 failure. Success
-prints a JSON summary with `roundtrip=PASS` and `deterministic_exit7=PASS`.
-The peer never invokes lifecycle commands, starts children, creates host state
-or accesses rings, GPU, services or observation resources. It is solely a test
-fixture, and cannot substitute for the future supervisor entrypoint. Preserve
-commands, source identity, results and cleanup in the feature evidence namespace.
-Do not infer production host behavior from this probe.
-
-Acceptance on 2026-10-11: independent spec/standards review passed after bounding
-the command timeout to one hour. The qths1 registered store/controller/transport
-suites met the three-repeat gate (28/52/22 cases per suite); all three HF→qths1
-echo/exit7 probes passed with no task residue. See the original
-[server evidence](evidence/ms07a-acceptance-20261011.json) together with the
-[coordinator audit](evidence/ms07a-acceptance-audit-20261011.json), which retains
-extra repetitions and the notification-only hash change. This accepts only
-command transport; host supervision, disconnected process survival, real
-observation resources and business telemetry were outside that acceptance.
+Offline regressions are registered as `multiserver_transport_test`,
+`multiserver_controller_test` and `multiserver_store_test`; invocation is in
+[tests](../../tests/README.md). They exercise process/JSON failure and reconciliation,
+not real observation resources. The opt-in
+`tests/multiserver_transport_test.py --remote-probe` accepts explicit trusted SSH,
+Python, peer and known-hosts paths. Its Unicode echo and deterministic exit7
+check establish command transport only, not host supervision or dataflow.
+Current acceptance boundaries are in [project status](../PROJECT_STATUS.md).
 
 ## Host supervision and pipeline adapter (MS-07b/c)
 
-Build and no-dataflow gates are accepted on 2026-10-15; see the
-[stage result](evidence/ms07bc-build-gates-20261015.json). Actual multi-instance
-dataflow and native lifecycle functional acceptance remain pending.
+Build and no-dataflow gates are accepted; actual multi-instance dataflow and
+native lifecycle functional acceptance remain pending. See
+[project status](../PROJECT_STATUS.md) for the current boundary.
 
 The trusted host entrypoint is:
 
@@ -478,7 +432,16 @@ completion requires actual Station/sample extent, GPU bytes/publication, EOD and
 resource cleanup. Forced or manual termination cannot become normal PASS.
 
 Ring cleanup checks recorded SysV object IDs and ownership/size/creation facts,
-and refuses attached or replaced objects. Partial allocation without sufficient
+and refuses attached or replaced objects. Raw captured fingerprints are retained;
+only the SHM cleanup comparison permits the Linux `SHM_LOCKED`02000 state bit to
+change. Low-nine-bit access permissions and every other identity/geometry field
+must match. Either snapshot containing `SHM_DEST`01000 or unknown status bits is
+refused, even if both match; semaphores permit no high status bits. The same rule
+applies to the initial whole-family check and the immediate pre-ID-removal recheck.
+Attachment checks, exact-ID deletion and final absence are unchanged; partial
+deletion or any failure retains UNKNOWN and the owner claim. This cleanup rule
+does not establish packet/data closure or campaign PASS.
+Partial allocation without sufficient
 ownership evidence remains UNKNOWN; a pre-run absence check alone never
 authorizes removal. Claims release only after matching process/descendant/IPC
 cleanup evidence. Run records and failure evidence are retained, not treated as
@@ -502,8 +465,9 @@ It is not real-host acceptance. The opt-in `tests/pipeline_lifecycle_hooks_test.
 --deployment /absolute/host.json` creates real resources and is reserved for the
 server owner's validated fixture; never enable it during ordinary local discovery.
 Unified server tests must cover the unchanged control API through this actual
-runtime, not just doubles or a successful dry-run. See the maintained roadmap
-and task ledger for the pending matrix and frozen source identity.
+runtime, not just doubles or a successful dry-run. The matrix is defined below;
+remaining work is in [project status](../PROJECT_STATUS.md), with frozen identities
+retained in the corresponding machine-readable results.
 
 ### Unified functional acceptance entrypoint
 
@@ -514,15 +478,31 @@ python3 -B scripts/multiserver_acceptance.py --suite /absolute/suite.json --outp
 ```
 
 The trusted suite declares source/build identity, SSH endpoints, bounded deadlines
-and exactly three repetitions per case. Bundles, sender configs and host deployments
+and exactly three unique run IDs per case. Suite schema 2 identifies the approved
+campaign as `campaign_id: p3-four-instance-functional-v1`; its explicit
+`required_cases` and actual cases must both contain exactly `all_ready`,
+`prepare_rollback`, `manual_graceful`, `manual_force`, `runtime_failure` and
+`disconnect_reconnect` (18 runs). Missing, skipped, duplicate or mismatched evidence
+cannot produce PASS. Legacy schema 1 retains its ten-case/30-run contract; a
+diagnostic subset never certifies the new campaign. Bundles, sender configs and host deployments
 must already bind all run IDs and fixed future UTC windows. Tests send only formal
 observation-window data, without preparation traffic. Startup readiness remains
 required. The fixed peer fixture owns senders and reads receiver evidence; request
 JSON cannot provide executable paths, arbitrary commands or signal targets.
 
-Cases cover single and two-GPU operation (equal channels and one extra channel),
-all-ready gating, preparation rollback, finite EOD, graceful/forced manual stop,
-isolated runtime failure and disconnect/reconnect. Here preparation rollback means
+The schema-2 campaign preflights two receivers with GPU0/1 each, in the same explicit
+global-assignment/bundle order, with contiguous F=4/4/4/3, P=1, B=2,
+CI8, 1 MHz/channel, 512 samples/packet, 16384 samples/block, Power/MEAN-128,
+16.777728 s, CA/1.3 GHz centre/1 MHz spacing and dbnull without disk recording.
+New generated suites use `suite_id: p3-four-instance-30g-a125-v1`: Stations
+1000–1124, deterministic weights [15,1,125,2,2], 30 Gbps signal payload and
+30.25 Gbps UDP datagrams. Historical A4 suites/results retain their exact A4
+geometry; neither workload permits arbitrary Station counts or weight shapes.
+The last participant rejects preparation only after the earlier three are READY;
+their exact owners must have confirmed rollback and process/IPC release evidence.
+Runtime fault repetitions target the first receiver GPU0, second receiver GPU0,
+then second receiver GPU1. Legacy cases also support single/two-GPU diagnostics.
+Here preparation rollback means
 resource initialization failure, not pre-observation data transmission. Its private
 negative bundle declares one SHA-bound deviation and the exact rejected instance.
 Runtime failure must match the preinstalled fault target, process identity and
@@ -530,14 +510,279 @@ authoritative GPU exit; a different failed instance cannot satisfy the test.
 Healthy instances continue after a local GPU failure; authoritative input-sender
 failure stops the whole test transfer.
 
+#### Generate the frozen P3 inputs
+
+The existing bundle builder and acceptance peer are integrated by one local-only
+fixture entrypoint (no SSH, build, credentials, new scheduler or traffic):
+
+```text
+python3 -B tests/fixtures/multiserver_campaign_fixture.py --operator /absolute/operator.json --output /absolute/new-campaign
+python3 -B scripts/multiserver_acceptance.py --suite /absolute/installed-campaign/suite.json --output /absolute/results/p3
+```
+
+Run generation only after the server owner supplies the verified installed facts.
+`operator.json` has exactly these fields (no guessed build-directory defaults):
+
+| Field | Required operator fact |
+| --- | --- |
+| `schema_version` | Integer `1` |
+| `campaign_root` | New absolute task-scoped installed path, identical on HF and all four peers |
+| `source_root` | Absolute synchronized repository path, identical on all peers |
+| `first_utc_start` | Future UTC `YYYY-MM-DD-HH:MM:SS`, 600–900 seconds after generation |
+| `slot_seconds` | Integer 600–800 seconds between immutable observation starts |
+| `identity` | Existing suite identity: `source_revision`, 64-lowercase-hex `source_manifest_sha256`, `build_id` |
+| `ssh_path` | Exact absolute HF SSH executable |
+| `endpoints` | Exactly `qths1`, `qths2`, `qtpulsar1`, `qtpulsar2`; each contains existing validated `ssh_host`, absolute `python_path`, task-scoped absolute `known_hosts_file` |
+| `receivers` | Exactly `qths1`, `qths2`; each contains `binaries`, verified `ipc`, observed `cpus` and `online_cpus` |
+| `senders` | Exactly `qtpulsar1`, `qtpulsar2`; each is its installed `fpga_sender_sim` binary pin |
+
+Each receiver `binaries` map contains `compiler`, `numactl`, `dada_db`,
+`dada_dbnull`, `gpu`, `unpack`, `receiver`, `gpu_probe`. Every binary pin is exactly
+`{path,sha256,leaf:true}`: absolute installed path, lowercase SHA256, and reviewed
+no-fork/exec-only contract. `ipc` is exactly
+`{max_readers,header_buffers,exclusive_create:true}`, using the native probe's
+validated PSRDADA constants (both 1–64). Generation validates these declarations;
+it does not assert that remote bytes, loader behavior or capabilities were checked.
+
+Each receiver's `cpus` uses the existing deployment-inventory CPU map shape:
+logical CPU strings map to exactly `{socket_id,core_id,numa_node,smt_siblings}`.
+`online_cpus` is the separately observed list of online integer logical IDs.
+Supply the complete per-host map, including SMT siblings; do not copy one host's
+map to another or derive raw package/core IDs from logical numbering or lscpu's
+dense CORE indices. For example, both observed maps contain this fragment:
+
+```json
+"cpus": {
+  "2": {"socket_id": 0, "core_id": 3, "numa_node": 0, "smt_siblings": [2, 26]},
+  "26": {"socket_id": 0, "core_id": 3, "numa_node": 0, "smt_siblings": [2, 26]}
+}
+```
+
+This is a fragment, not a complete runnable operator input. CPU4 differs:
+qths1 has raw core5, qths2 raw core6. The authoritative correction evidence is
+`.staging/p3-functional-20261017073133Z/cpu-topology-raw-20261017.json`, SHA256
+`4db12fea94fb617a90252b88d740ec82aae073c3a3dd924a2df25bbae17bf78f`.
+For each host, use its successful `parsed.cpus` records: convert the observed
+`physical_package_id` and `core_id` strings to integer `socket_id` and `core_id`;
+require exactly one observed `numa_nodes` entry for `numa_node`; convert that
+record's comma-separated `thread_siblings_list` to integer `smt_siblings` (the
+supplied evidence contains comma pairs, not ranges). Populate `online_cpus` only
+from records with `online == "1"`, checked against the observed `cpu_online` mask.
+Do not synthesize absent rows or replace IDs with list positions. Keep the evidence
+identity with the operator record. Generation builds one inventory from these
+explicit records and derives all bundle inventories and installed resource claims
+from that same inventory. It rejects missing/offline assigned CPUs, duplicate
+physical cores, inconsistent sibling records and invalid required NUMA placement;
+the server's exact live sysfs comparison remains mandatory.
+
+HF authentication remains the existing validated configuration: generation creates
+no SSH aliases, IdentityFile option, persistent configuration or credentials.
+The server owner must test the exact adapter argv with BatchMode,
+StrictHostKeyChecking and the supplied known-host file before allocating resources.
+
+The tree contains `suite.json`, `expectations.json`, eighteen `inputs/` directories
+with ordinary bundle-builder outputs, two shared `hosts/` deployments, four
+`peers/` configurations and four fixed `precheck/` STATUS requests. It also emits
+private mode0700 `state/<host>` parents for all four receiver/sender endpoints,
+and receiver `runs/` and `logs/` parents. Preserve empty directories and their
+permissions during installation; the runtime still creates only its owned leaf
+where specified. Every serialized remote run_dir remains the declared lexical
+POSIX path. Generation validates a copy but does not write generator-host
+`Path.resolve()` results into remote artifacts (for example macOS must not rewrite
+`/home/...` to `/System/Volumes/Data/home/...`). Runtime canonicalization/no-follow
+security checks remain unchanged on the actual target.
+Each sender has four jobs per observation (72 pinned jobs
+over 18 runs). At every destination qtpulsar1 covers Stations 1000–1062 and
+qtpulsar2 covers 1063–1124 exactly once (63/62 Stations). Their F4 rates are
+4.0635/3.999 Gbps and F3 rates 3.0555/3.007 Gbps, with 32769 groups per Station.
+Each instance expects 4,096,125 records; F4/F3 full compute blocks are
+16,384,000/12,288,000 bytes. The sample axis remains 1024 full blocks plus a
+512-sample tail; full/tail output remains 4096/128 and 3072/96 bytes.
+Source ports 41000–41003 are distinct.
+Destination ports are 10000/10001 on each observed receiver. qths1 GPU0/1 and
+qths2 GPU0/1 receive contiguous F4/4/4/3. Each receiver uses primary physical cores
+0–7 and 12–19 (eight independent roles per instance, no SMT/core sharing), and
+separate complete raw/compute/output IPC families, including header and buffer
+keys. Per-ring count is eight; RAM/VRAM budgets remain 1 GiB/2 GiB per instance.
+The current Phase0 evidence supplies RAM/GPU/NIC facts and endpoints; explicit
+operator per-CPU records supply topology, not arithmetic from Phase0 summaries.
+Neither is a new live observation. Historical pre-preparation gaps remain historical.
+
+Generation uses private staging and atomic no-replace publication; even an existing
+empty output directory is rejected unchanged. Install the generated tree intact,
+preserving private deployment/sidecar permissions, and verify its complete frozen
+file identity before use. The negative bundle is an independent non-hardlinked
+copy with exactly one declared weight-byte deviation and the original manifest;
+only the last qths2/GPU1 rollback participant uses it. Owner-bound runtime faults
+are GPU0/qths1, GPU0/qths2, GPU1/qths2 by repetition, with a fixed 1-second delay.
+All runtimes enable processed-output proof. Reconnect means record reopen/query.
+
+600-second slots reserve ten minutes for healthy launch/readiness, the 16.777728-s
+stream, drain, evidence collection and cleanup. The 18-slot reservation is about
+three hours, not eighteen consecutive 16-second transfers. The 800-second upper
+bound also covers three immediately rejected rollback slots within the existing
+one-hour sender lifetime. These are healthy-path reservations, not permission to
+consume every pathological SSH timeout and still claim a successful schedule.
+Verify clocks, loader/native gates, pins and deployment time before generation;
+complete installation and begin the runner within the first reserved margin.
+Missed readiness/start windows fail; never shift a frozen UTC or send late as PASS.
+A new campaign path and schedule are required after a missed window.
+
+Before invoking the acceptance runner, the server owner must execute these
+no-dataflow installed-entry checks, each on its named receiver through the
+validated HF transport (or as a separately transferred versioned validation
+step). Use the actual synchronized source path and newly installed campaign path:
+
+```text
+qths1: /usr/bin/python3 -B ABS_SOURCE/tests/fixtures/multiserver_acceptance_peer.py --deployment ABS_CAMPAIGN/hosts/qths1.json
+       stdin bytes: ABS_CAMPAIGN/precheck/qths1-gpu0.json; then qths1-gpu1.json
+qths2: /usr/bin/python3 -B ABS_SOURCE/tests/fixtures/multiserver_acceptance_peer.py --deployment ABS_CAMPAIGN/hosts/qths2.json
+       stdin bytes: ABS_CAMPAIGN/precheck/qths2-gpu0.json; then qths2-gpu1.json
+```
+
+These are four separate bounded CLI calls, retaining exact argv, exit code,
+stdout/stderr and binding. Each loads its complete 36-binding host configuration;
+require exit0, `state:NEW`, `outcome:UNKNOWN`, `generation:null` and false data/EOD
+evidence. This means only that the observation has not started, never dataflow
+PASS. Private host roots/`agent.lock` are allowed pre-control resources owned by
+this new campaign and must be recorded in its run manifest. Require no daemon,
+process ledger, native process, ring or observation journal; receiver run/log
+parents stay empty and senders remain unarmed. Verify all four installed state
+parents are private mode0700, including sender endpoints. Do not create missing
+parents by manual repair: failed installation/precheck aborts before starting the
+runner, and requires a newly generated/installed campaign identity and fresh UTC.
+Preserve previously failed campaigns and evidence unchanged. The standalone
+native/loader gates below remain separate requirements.
+
+`expectations.json` derives exact record/raw/compute/output byte counts, Station
+counts, integration samples, full blocks, 512-sample partial tail and exclusive UTC
+ends. Its relative original-sample interval `[0,16777728)` is expected, not measured
+GPU progress. For healthy COMPLETED schema-2 instances, collection additionally
+retains the original SHA-bound `unpack.result`, ordered Station counts and highest
+ordinals. Acceptance requires each Station's 32769 packets and final ordinal32768;
+`source_sample_range` maps `[0,16777728)` with the immutable UTC/sample interval and
+explicit basis `inferred_from_observed_highest`. It is not an independently
+measured output timestamp or published-output frontier. Failed/aborted/manual-stop
+owners are not required to provide a fabricated complete range. Schema1 behavior
+is unchanged.
+
+Build gates use `/home/user/wy/tools/cmake-3.31.12/bin/{cmake,ctest}` on both
+receivers, `PKG_CONFIG_PATH=/home/user/psrdada/bin`,
+`-DBUILD_RDMA_PIPELINE=ON -DUSE_CUDA=ON`,
+`-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc`,
+`-DCUDAToolkit_ROOT=/usr/local/cuda-12.8`, and explicit build/install RPATHs for
+`/home/user/psrdada/lib;/usr/local/cuda-12.8/lib64`.
+For the capability-bearing receiver, verify transitive loader resolution, not just
+direct RUNPATH: an executable `DT_RPATH` (for example via the reviewed build flag
+`-DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags`) or equivalently verified
+dependency RPATHs must cover PSRDADA's CUDA dependency. Record `readelf -d`,
+environment-clean `ldd` and environment-clean actual executable startup after the
+exact approved capability step. No `not found` or startup loader error is allowed;
+`LD_LIBRARY_PATH` alone is insufficient under secure exec. Runtime deployments
+propagate `/usr/local/cuda-12.8/lib64:/home/user/psrdada/lib` for ordinary workers.
+Do not change global ldconfig or use sudo as a loader workaround.
+
+Run the existing native IPC probe gate with its explicit verified `--probe` path.
+The standalone native no-input lifecycle hook requires an independently scoped
+`runtime.kind=pipeline` deployment and must not consume frozen campaign resources;
+if an existing isolated versioned fixture is unavailable, report that gate as
+uncovered instead of inventing hand orchestration. Real GPU timing, capability
+startup, no-input native hooks and 18 live runs remain server-owner gates, never
+claims established by the portable fixture tests.
+
 Compiler work is also an owned retained subprocess with a readiness deadline and
 bounded log reads. Unknown liveness/reaping cannot justify releasing its claim.
 Temporary observation uncertainty does not by itself kill a healthy pipeline or
 renew the last confirmed state. Shared optional lifecycle JSON publication uses
 exclusive temporary creation and no-replace publication.
 
+### P3 first processed-output proof (opt-in)
+
+Trusted host runtime configuration may set `processed_output_proof: true` for
+`pipeline` (or the fixed `pipeline-fixture`). It must be a boolean; omission or
+false leaves the normal GPU argv and processing unchanged. The runtime adds
+`--first-output-file <private run_dir>/gpu.first-output --lifecycle-generation
+<owner.generation>` to `pipeline_worker`. These two optional CLI arguments must
+be supplied together; existing ready/result/metrics arguments remain compatible.
+
+Only a successful positive-byte output-ring commit publishes this record, once
+per worker invocation, for both staged and direct execution. Zero-byte closes,
+failed commits, READY, elapsed time and CUDA completion do not produce proof.
+Publication failure propagates as a worker processing failure. After successful
+publication, subsequent blocks perform no further record construction or writes.
+The schema-1 marker contains `pid`, `config_id`, `geometry_id`, `generation`,
+`input_key`, `output_key`, positive integer `output_bytes`, and
+`published_blocks: 1`. It uses the existing private atomic no-overwrite publisher.
+
+During schema-2 manual graceful/force cases only, the existing health request
+sets `context.require_processed_output: true`. Receiver peers return
+`processed_outputs: [{owner, process_identity, proof, artifact}]`; a missing marker
+is `{owner, process_identity: null, proof: null}`. Present records must be private,
+regular, singly linked, bounded JSON, match the current run-directory owner,
+generation, PID and compiler config/geometry/ring keys, and match the retained GPU
+ledger's full live `/proc` fingerprint (including start ticks and boot ID).
+Malformed, foreign, stale and substituted-process records are errors, not progress.
+
+The runner waits at most `case_timeout_seconds` for all four current live
+instances, retaining the triggering rows in `processed_output_before_stop` and
+the same-named event before requesting stop. Missing proof cannot become PASS
+through successful cleanup or cached-result reuse. Legacy schema-1 manual cases
+retain their prior contract. This one-shot evidence is not live telemetry,
+normal-completion proof, rate measurement or a P4 monitoring interface. Local
+portable checks do not replace the Linux worker build, no-input hook gate, both
+worker execution paths, and real four-instance P3 manual-stop server tests.
+
 The runner records intent before effects and retains compact results, process/IPC
-proof and first-failure evidence. `--resume` reconciles and stops unfinished runs;
+proof and first-failure evidence. Reused final results must match the suite identity,
+case, run, repetition paths/expectations and complete retained immutable-input snapshot;
+unbound older result files require a new campaign rather than implicit migration.
+`--resume` reconciles and stops unfinished runs;
 it never replays starts or injections and marks interrupted verification incomplete.
-Cleanup cannot overwrite the test outcome. A failed cleanup stops subsequent cases.
+Cleanup cannot overwrite the test outcome. An unexpected failure stops later
+repetitions of that case, including on resume; subsequent cases may proceed only
+after confirmed cleanup. P3 requires the declared case order: all three `all_ready`
+repetitions must PASS before any of the other five groups runs. Any normal failure,
+including a cached failed result on resume, ends the entire campaign after cleanup.
+A failed cleanup stops the entire campaign. Missing/skipped repetitions never PASS.
 This is functional acceptance, not a throughput or real-time performance campaign.
+
+## Pending monitoring and UI contracts
+
+These are required boundaries for future work, not implemented live telemetry.
+The one-shot P3 first-output proof above does not provide periodic progress.
+
+- Snapshots bind observation/run/server/GPU/config identity, instance generation
+  and report sequence. Counters are accepted VDIF records/bytes and successfully
+  committed output blocks/bytes. Rates use deltas over one local monotonic-clock
+  window; generation changes or resets restart the estimator. Receive/output
+  rates each compare against their own expected boundary, not against each other.
+- Input frontier is the greatest legal sample end and may cross missing data.
+  Output end is the ordered published exclusive end on the original sample axis,
+  including actual integration/partial coverage. CUDA completion, planned rate
+  and wall time cannot replace publication. Quality counters retain units/range;
+  absent or stale data is null/unknown, not zero or complete.
+- Compare only the same run/time grid with fresh reports and visible status age.
+  Common progress is the minimum confirmed output end of all required instances;
+  a missing/stale participant makes current common progress unconfirmed. Never
+  subtract monotonic clocks across hosts. Asynchronous max-minus-min has sampling
+  uncertainty, not an exact synchronization guarantee.
+- Distinguish bounded offset, recovered jitter, sustained lag, output stall while
+  input continues, and stale reporting. Detect common input decline and growing
+  zero-fill even when relative progress looks normal. Do not automatically
+  restart, migrate or change configuration.
+- Snapshot access must be thread-safe, bounded and opt-in; no per-packet file or
+  network writes and no debug-log scraping as live truth. Test gaps, partial/EOD,
+  failed commits, generation/report reordering, common input decline and enabled
+  versus disabled overhead before reporting live monitoring accepted.
+- Web and CLI reuse this controller for versioned config selection/upload,
+  preflight, start/status and whole-observation stop. Show server/GPU/frequency,
+  config identity, first error, actual/expected rates, original sample progress,
+  quality and status age. Keep sample/time, sequence and cumulative record/byte
+  counters integer-safe in JavaScript. Default loopback with authenticated/authorized
+  access; bound uploads/paths, reject traversal, arbitrary programs/shell and
+  cross-origin state changes. Credentials stay outside Observation/logs.
+
+Output publication ends at the output ring. Future network-send completion is
+a separate boundary, not downstream receipt/consumption or multi-instance merge.
+Polling suffices for the first UI; an online schema editor, HA and automatic
+recovery are outside this scope.

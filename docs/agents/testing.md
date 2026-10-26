@@ -1,116 +1,90 @@
-# 多服务器分支测试与验收
+# 测试与服务器验收
 
-本规则面向 `codex/multi-server-observation` 的配置、控制、同步接收与计算。
-测试范围由变更影响决定，不自动重跑历史单实例性能实验。
-分支、源码和远端目录隔离遵循[路线图](../superpowers/plans/2026-09-12-multi-server-control-roadmap.md)。
+范围、已完成和待办只维护在[项目状态](../PROJECT_STATUS.md)；
+调用见[tests](../../tests/README.md)，配置/生命周期见现有控制指南。
+只测变更影响的边界，不因为新增功能或文档变动重跑不变的历史性能基线。
 
-## 验收边界
+## 身份与环境
 
-- 本地测试是开发证据。新增模块或行为须交由既有“GPU服务器代码测试”任务在目标
-  Linux 服务器验收；开发任务不自行部署或运行远端测试。
-- 配置解析、bundle、离线控制、SSH transport、主机监管和真实数据流分别验收。
-  mock、dry-run、编译预算或 SSH 往返通过，不等于多实例数据流通过。
-- 不变的数据面基线可复用其身份和证据；变更触及算法、ring 生命周期或吞吐时才补
-  对应回归与性能测试。
-- 测试入口须版本化，接受显式配置，可从干净状态复现并输出机器可读结果；
-  临时脚本和交互命令不能作为最终验收入口。
-- 本分支功能状态及验收入口只维护在[任务台账](../control/task-ledger.md)，
-  测试调用见[tests](../../tests/README.md)。
-
-## Phase 0 与身份冻结
-
-修改远程测试控制器前，由测试任务在每个目标执行只读 Phase 0，记录：
-
-- 必需程序的绝对路径、版本、支持选项和动态库解析；
-- 用户、设备、网络权限，NIC/link/MTU/NUMA、CPU、内存和磁盘容量；
-- NTP/PTP 状态及影响 argv/JSON 的 shell 行为；
-- 选定构建目录、源码、配置和可执行文件身份。
-
-缺失设施报告 `ENV_BLOCKED`，附失败命令和输出；不得猜路径、静默安装或改变网卡配置。
-环境经批准修改后复查。qths1 使用已验证的
-`/home/user/wy/tools/cmake-3.31.12/bin/cmake` 和配套 `ctest`，不混用系统版本。
-
-源码以本地功能 worktree 为准。阶段性变更收口或测试前更新
-`config/testing/multiserver-source-manifest.sha256`；普通文档编辑不逐次刷新 SHA。
-冻结验收 manifest 不重写。测试任务完整增量同步隔离的功能源码，保留 build、数据和
-结果，逐项校验后再构建。显式构建目录不得回退到默认路径；远端不执行 Git。
+- 远程工作由既有GPU服务器测试任务执行；开发本地/mock/编译预算不是服务器验收。
+- 运行前只读确认程序绝对路径、版本/选项、动态库、用户/权限、NIC/link/MTU/NUMA、
+  CPU/GPU/内存、时钟和必要容量。缺失事实只阻塞依赖该事实的阶段，不猜路径或静默装库。
+- qths1使用 `/home/user/wy/tools/cmake-3.31.12/bin/cmake` 及配套`ctest`，
+  CUDA/PSRDADA位置按实际检查记录；不混用系统工具或旧默认build。
+- 临时CAP_NET_RAW必须绑定精确receiver二进制并在结束移除。带capability的加载器行为
+  不能用普通`LD_LIBRARY_PATH`下的ldd代替；qths2已登记系统CUDA/PSRDADA库路径，仍须复查。
+- 本地功能worktree是源码来源；增量同步保留build、数据和结果。阶段收口/测试交接才刷新
+  `config/testing/multiserver-source-manifest.sha256`并完整校验，不在日常文档编辑后反复冻结。
+  历史manifest保持原样，它描述历史快照，不拿来验证当前文档树。远端不执行Git。
+- 多服务器源码、build、运行目录和结果与论文隔离；硬件共享还须核对实际任务占用，
+  不把某台机器的CPU/NUMA/端口写成产品默认值。
 
 ## 重复与覆盖
 
-| 类别 | 最低正式要求 |
+| 范围 | 默认验收要求 |
 | --- | --- |
-| 配置、CPU、离线控制与 transport | 受影响版本化测试连续三次通过 |
-| CUDA 数值 | 同一输入/seed/tolerance 连续三次通过，记录 shape/bytes、误差和 NaN/Inf |
-| 进程/ring/网络集成 | 三次独立、干净的资源生命周期，计数与 EOD 闭合 |
-| 性能点 | 一次 warm-up 加三次 measured；每次均满足预先确定的速率、时长与闭合门禁 |
-| 故障注入 | 确定性输入和期望状态，覆盖失败、恢复查询与定向清理 |
+| 配置/CPU/控制/transport | 受影响版本化测试连续三次通过 |
+| CUDA数值 | 同输入/seed/tolerance三次，记录shape/bytes、误差及NaN/Inf |
+| 进程/ring/网络 | 三次独立、干净生命周期，计数和EOD闭合 |
+| 性能点 | warm-up1＋measured3，逐轮满足约定速率、时长和闭合 |
+| 故障注入 | 明确输入与期望状态，验证故障、恢复查询和定向清理 |
 
-只执行与本次改动相关的集合；同一用例的 direct 与 CTest 调用不算两种覆盖。
-CTest 未注册、目标未构建、缺少参数或 skip 不能报 PASS。统计包含全部重复，不能只挑最好结果。
+用户明确指定的campaign参数优先，例如NT unpack采用prep1s、无warm-up、3×60s。
+普通多实例campaign默认不发送preparation数据；预启动、READY和共同UTC开始时间仍保留。
+历史paper-profile的prep1s/无warm-up/3×60s只属于该实验，不反向修改默认或旧结果。
+统计全部重复，不挑最好一轮；direct和CTest调用不是两种独立覆盖。
+未注册、未构建、缺参数、skip及未执行均不能报告PASS。
 
-## 多实例必须验证的行为
+## 实际数据流
 
-配置与状态语义以[configuration](../control/configuration.md)、
-[lifecycle](../control/lifecycle.md)为准，验收至少覆盖：
+- 明确测试boundary、产品模式、Station/频道/偏振、block bytes/时间跨度、速率定义与时长。
+  配置合法、预算通过、SSH往返、最终字节闭合各自有用，但不能代替持续速率验收。
+- 多实例验证频道覆盖/资源冲突、公共时间网格/权重切片、全部READY后启动、准备失败撤销、
+  运行故障只隔离故障实例、人工停止整次观测、重启/断连后reconcile且不重复启动。
+- 缺失Station不能变成较小阵列；missing/invalid/duplicate/late/zero-fill按原契约单独记录。
+  partial/EOD覆盖、实际receiver/unpack/GPU/output计数和处理时长必须核对。
+- data rate由实测字节增量和明确时间窗口计算，计划block-aligned rate不是实测值。
+  GPU-only用compute-ring payload rate；output以成功ring commit为边界，不以CUDA提交代替。
+- 服务P50/P95、arrival间隔、HWM/背压和质量计数共同解释余量；配置多个stream不证明重叠，
+  需要事件或时间线证据。扩大ring只缓冲抖动，不解决持续服务不足。
 
-- 频道覆盖与重叠、server/GPU 唯一分配、同主机 CPU/endpoint/ring/目录冲突；
-- 共同开始时间、每包采样数、block 时间跨度、积分整除；各实例按局部 F 派生字节几何；
-- 权重频道切片保持 Station、偏振和波束顺序，实例加载相应 Observation/ResolvedPlan；
-- 全部必需实例准备好之后才启动；启动失败清理本次准备的资源；
-- 运行中一个实例失败，健康实例继续，整体标记部分失败；不能把缺失实例当完整观测；
-- 人工停止作用于整个观测；停止、排空、超时升级及重复命令均按生命周期契约处理；
-- 控制端重启先查询实际状态，不盲目重启或重复创建进程/ring；
-- 接收与输出进度来自数据采样时间，不能用服务器当前时钟代替；
-- 输出进度以按序发布到 output ring 为边界；当前关闭落盘，以 dbnull 验证 EOD。
+## 运行安全与结果
 
-真实数据流验收还要按实例核对 sender/receiver/unpack/GPU/output 的包、block 和字节。
-用户于 2026-10-15 确认：本轮及后续测试默认无 preparation 数据段，只发送正式观测
-窗口的数据。程序预启动、全部实例就绪检查和共同 UTC 开始时间仍保留；它们不是预备数据。
-历史工件保留当时的 preparation 配置和计数，不改写，也不因此重跑。
-完整、partial tail、缺包补零、重复/迟到、错误 header 和正常结束均须有明确期望。
-已配置 Station 的缺席不能静默变成更小阵列；实例故障不扩大为停止健康频段的默认策略。
+- 现有拓扑由HF分别连接目标，使用argv或版本化脚本，避免嵌套shell展开和反向自SSH。
+- 创建资源前核对输入、二进制、endpoint、就绪条件和归属；wrapper转发信号，
+  记录真实子进程PID/PGID、argv及退出结果，后台进程不占用SSH输出管道。
+- 只清理本次证明归属的进程/IPC；不广泛pkill、不凭未知key删除。`dada_db -p`会创建资源，
+  不是只读探针。未确认退出/归属时保留UNKNOWN及恢复状态，不宣称清理通过。
+- 性能测试不引入落盘瓶颈；必要的materialized字节核对另限定范围。
+- `TEST_RESULT`、`CLEANUP_RESULT`、通知结果分别记录。环境/同步/harness错误不是产品吞吐失败；
+  正确性失败与持续速率不足也分开。超时保留首错和必要进程/资源证据。
+- 原始结果与冻结manifest不回写；更正通过可追溯裁决，不能改summary冒充重测。
+  清理结果不能覆盖测试结果。通过后也不自动commit/push。
+- 工件默认留在已忽略结果目录；保留权威机器结果、实际配置/版本身份、关键原证据和清理证明。
+  公共配置一份、每轮仅记录差异；必要原证据可无损归并，先验证独立读取及SHA。
+- 删除重复展开、临时fixture、已解决诊断、通知回执和过期计划，核对引用不失效。
+  已封存suite不追删个别文件或改manifest；删除既有结果按用户批准范围执行。
+- 不把测试目录管理、移动清单、文件数量、回收记录或过程日志写进Git/Markdown。
+  只维护一个必要的结果入口，论文明确需要时才提交精简机器摘要，不另写同义验收报告。
 
-## 运行安全
+## Unpack诊断
 
-- 控制 host 按部署清单分别连接目标。现有测试拓扑由 HF 编排，不让 qths1 反向 SSH sender。
-- 使用 argv 或版本化脚本，避免嵌套 SSH shell 展开；host-key 文件限定到本次任务。
-- 资源创建前验证配置、二进制、网络 endpoint、能力和就绪条件；数据窗口遵循上述
-  无 preparation 规则。多实例 CPU/NUMA/端口由部署输入决定，
-  不把某台机器的固定核号当产品默认值。
-- 每个进程保存真正子进程 PID/PGID、argv、环境、退出状态；wrapper 必须转发停止信号。
-  后台子进程不能意外持有 SSH stdout/stderr 导致启动互等。
-- 控制器 self-test 后检查无任务进程/ring/capability 残留，再开始集成。
-- 清理仅操作本次记录的资源，不使用广泛 pkill 或未经归属确认的 ring key。
-  `dada_db -p` 会创建资源，不能用作只读探针。
-- 超时保留首错、状态时间线和进程证据；清理状态不得覆盖测试结果。
-- 性能测试不引入落盘瓶颈。确需 materialized 数据核对时另行明确范围。
-- 创建远端目录时记录任务、来源任务 ID、用途及保留/清理条件；结果删除需用户授权。
+`vdif_unpack_worker --diagnostics timing` 或controller的`--unpack-timing-diagnostics`
+为可选计时，可与`missing-per-second`合用；保持Release和原拓扑。关闭/不可用是明确状态，
+不是测得零。workers的parse/copy合计可能重叠，不是stage墙钟或DRAM带宽；
+`parse_workers/copy_workers`包含dispatch/barrier，`prepare_missing`包含扫描及补零，
+`writer_copy`不包含Acquire/Commit。direct没有异步writer，不制造旧writer指标。
 
-## 结果接口
+`scripts/unpack_copy_benchmark.py --help` 是A/B/C内存诊断入口：A为raw→window，
+B为window→compute，C为实际engine＋异步writer；不是PSRDADA/NIC/backpressure验收。
+真实CPU/NUMA、有效字节、计时与检查阶段需记录，初始化/prefault/后检查不并入copy计时。
+CPU百分比的一核为一个逻辑CPU；缺失采样不补零。有效GB/s不是DRAM读写流量之和。
 
-每阶段只保留一份精简 JSON 结果及必要原始证据，放在 `docs/control/evidence/`
-或该阶段记录的隔离结果目录。指南说明接口和复现方法，不逐轮复制测试日志。
-
-结果至少包含：测试范围和命令、源码/配置/构建身份、输入和有效参数、每轮状态、
-首个失败及原始错误、资源归属与清理结果、证据路径和 SHA。
-数据流结果另保留实例身份、process ledger、状态时间线、计数/时间/速率及共同进度。
-只收集实际拓扑产生的文件；早期失败中未产生的可选诊断文件不能误判为清理失败。
-
-- `SYNC_FAIL`、`ENV_BLOCKED`、`HARNESS_FAIL` 是身份、环境或测试系统问题，
-  不能作为产品吞吐失败。
-- 正确性失败与持续速率不足分别报告；最终计数闭合不代表按要求时长完成。
-- `TEST_RESULT`、`CLEANUP_RESULT`、`RESULT_NOTIFICATION` 独立记录。
-- 原始结果保持不可变；更正附可追溯裁决，不能手改 summary 冒充重新测试。
-- 测试任务完成或受阻均须向来源开发任务明确回传结果，确认发送成功。通过后由用户
-  决定 commit/push，不自动执行。
-
-## 性能与业务监测字段
-
-预先确定各实例输入 data rate、packet rate、block bytes/时间跨度、时长和余量。
-记录实测接收/输出速率及分母时间窗口，配置速率不可冒充实测，聚合时不能重复计算数据。
-GPU-only 若用于诊断，速率明确为 compute-ring payload rate。
-
-持续性判断同时使用数据时间进度差、stage service/arrival、ring/queue HWM 或
-背压时间、loss/zero-fill 和资源利用率。配置了多个 stream 不等于产生重叠；
-需要 overlap 指标或时间线支持。首个饱和阶段必须由对应边界的计数与等待证据支持，
-不能只看 sender rate。扩大 ring 只能缓冲抖动，不能解决长期服务率不足。
+可选`--perf-stat`先验证固定sudo/perf/FIFO权限；不提升native进程，不改sysctl或网卡。
+core事件是指定CPU的system-wide而非TID独占；IMC按socket统计并含背景，
+不作payload独占归因或未经约定的idle扣除，已按MiB缩放的CAS只换算一次。
+保留原始count/unit/runtime/running百分比，必需事件至少90%coverage；不可用不是零。
+计时用enable/disable请求与ACK包络，IMC速率用包络中点，保留半宽不确定度；
+两端与native测量时长差不超过5%，不能以sampler总寿命或counter runtime代替。
+未确认sampler退出时不删FIFO、不称raw hash已固定或清理PASS。
+这些诊断只支持对应内存路径结论，不能单独确定真实数据流的唯一瓶颈。

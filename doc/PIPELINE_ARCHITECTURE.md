@@ -30,9 +30,11 @@ UDP/Project VDIF sender
 接收采用一个 destination-only flow、一个 QP/CQ/接收线程，NSGE=2 将网络头写入 scratch，
 将 Project VDIF record 直接写入 raw-ring slot。
 
-unpack 使用 coordinator、parser worker pool 和单 writer。Station ID 按本实例
-ResolvedPlan 映射到固定 A 轴；时间排序、缺失判定和补零在有界 window 中完成。
-writer 按数据 ordinal 发布 compute block，ACK 后才能复用 window range。
+unpack 的coordinator按本实例ResolvedPlan将Station映射到A轴，统一排序、去重和缺失判定，
+parser workers并行parse/copy。默认window-copy由单writer保序发布、ACK后复用；
+可选direct-compute-ring由workers写未发布的compute block，coordinator单一保序发布。
+direct48不扩大logical window或改变缺包规则，具体接口见
+[worker说明](../apps/vdif_unpack_worker/README.md)。
 
 GPU worker 的固定合法链为：
 

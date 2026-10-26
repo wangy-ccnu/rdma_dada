@@ -1,8 +1,7 @@
 # Multi-server configuration inputs
 
-This is the current configuration/API and reproduction guide. Accepted test
-snapshots are linked from the [task ledger](task-ledger.md); future work belongs
-to the [roadmap](../superpowers/plans/2026-09-12-multi-server-control-roadmap.md).
+This is the current configuration/API and reproduction guide. Accepted scope
+and remaining work are maintained in [project status](../PROJECT_STATUS.md).
 Examples are static fixtures, not live host assignments.
 
 ## Inputs and derived values

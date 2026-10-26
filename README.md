@@ -31,7 +31,7 @@ CUDA 计算，实现多阵元数据的并行解包、波束形成、功率或偏
   不使用服务器当前时间代替观测进度。
 
 接收使用 NSGE=2 将 Project VDIF record 直接写入 raw ring；解包按 Station→A 轴
-重排，通过多个 parser 和单 writer 保序发布。GPU worker 从 CUDA 注册的 compute
+并行重排，默认单writer或可选direct模式的coordinator保序发布。GPU worker从CUDA注册的compute
 ring 执行 H2D，完成算法链后按 block sequence 写入 output ring。
 
 `STOKES` 产品模式输出 `AA、BB、AB_REAL、AB_IMAG` coherency 基底，

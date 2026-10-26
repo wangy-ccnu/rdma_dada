@@ -1,39 +1,45 @@
-# 多服务器接收与计算：项目状态
+# 项目状态
 
-当前分支：`codex/multi-server-observation`。更新日期：2026-10-15。
+更新：2026-10-26。多服务器功能目标分支为 `codex/multi-server-observation`；
+direct compute/NT 在 `codex/unpack-direct-compute-window` 开发，代码已合入前者。
 
-## 已完成范围
+## 已完成与限制
 
-| 范围 | 当前状态 | 验收入口 |
+| 范围 | 已有证据 | 不代表 |
 | --- | --- | --- |
-| MS-01/02 全局观测与部署校验 | 配置覆盖、资源冲突、公共时间网格等已通过服务器验收 | [MS-01/02](control/ms01-ms02-acceptance.md) |
-| MS-03–05 实例配置生成 | 资源清单、权重切片、可移植 bundle 与现有编译器衔接已验收 | [MS-03–05](control/ms03-ms05-acceptance.md) |
-| MS-06 观测级控制 | SQLite 状态、集中启停决策、局部故障隔离、重启协调已通过离线控制验收 | [MS-06](control/ms06-acceptance.md) |
-| MS-07a SSH transport | 命令与 JSON 传输、超时和失败路径已通过服务器验收 | [原始结果](control/evidence/ms07a-acceptance-20261011.json)、[协调审计](control/evidence/ms07a-acceptance-audit-20261011.json) |
-| MS-07b/c、I1 构建及无数据流门禁 | 用户确认本阶段验收；生产程序构建及 13 项注册测试连续三次通过 | [本阶段结果](control/evidence/ms07bc-build-gates-20261015.json) |
-| Observation 单一配置入口 | 旧独立 pipeline/unpack/worker JSON/CONF 入口已移除，保留运行时结构与算法；服务器 17 项测试各三次通过 | [入口清理验收](control/evidence/ms08-observation-cleanup-acceptance-20261011.json) |
+| 全局配置、部署校验、权重切片、实例 bundle | 配置与服务器门禁通过；使用方法见[配置指南](control/configuration.md) | 实际多实例持续处理通过 |
+| 控制器、SSH transport、主机监管 | 离线控制、构建及无数据流门禁通过；接口见[生命周期](control/lifecycle.md) | 真实四实例故障/停止/重连矩阵通过 |
+| qths2 NT/direct-compute-ring unpack | A469/F4/P1，约30G，prep1s，60s×3 measured、无warm-up；三轮通过 | GPU Full、最大速率或默认 memcpy 路径通过 |
 
-以上不代表真实多实例同步接收/计算或实时业务监测已经验收。
-现有数据面复用 RDMA → raw ring → parallel unpack → compute ring →
-GPU → output ring；算法契约见[流水线架构](../doc/PIPELINE_ARCHITECTURE.md)。
+NT unpack 的参数、计数、限制与权威结果路径统一见
+[机器可读验收摘要](control/evidence/unpack-nt-acceptance-20261026.json)。
+原始结果在独立结果目录，不放入 Git；不再复制逐轮表、清理台账或测试文件清单。
+单实例历史 Full 和 GPU 结果不能替代四实例验收。
 
-## 下一步
+## 未完成
 
-1. 确认真实数据流测试所需权限，使用已实现的统一入口验证双 GPU 启停、隔离、
-   数据闭合、故障与断连恢复查询；每项三次。临时 CAP_NET_RAW 尚未获授权。
-2. 完成真实功能验收后，接入数据时间进度、实际速率等业务监测及用户控制入口。
+1. **四实例 P3 验收未通过。** 最后 A125 正常场景中，qths1 两个 unpack
+   因 window pressure 退出，qths2 完成但缺包；清理通过，其余17场未运行。
+   四实例 Full、故障隔离、人工停止和断连恢复仍须由现有版本化 runner 验证。
+   先处理用户要求的120秒调度：当前 fixture 仍要求 lead600–900秒、slot600–800秒，
+   不能只改指南数字便宣称已支持。
+2. **实时业务监测和 Web/CLI 操作界面尚未实现/验收。**
+   所需进度与安全边界见[后续接口约束](control/lifecycle.md#pending-monitoring-and-ui-contracts)。
+   P3 的一次性 first-output 标记不是实时监测。
+3. **direct48 的额外边界尚未验证。** 48块 compute ring 的 CUDA 注册/GPU持块、
+   独立采样的NUMA页驻留、已编写生命周期案例之外的实际库故障注入，以及
+   严格 matched comparison/最大速率均未由本次 unpack 验收建立。
 
-当前检查点按用户要求提交到功能分支；真实数据流未启动，论文分支未修改。
-后续无 preparation 数据、保留就绪检查和统一 UTC 开始时间，见[测试协议](agents/testing.md)。
-任务身份、阶段边界和保留证据见[任务台账](control/task-ledger.md)。
+后续只补变更影响的测试，不因文档或界面变动重跑历史性能实验，不另造第二套 runner。
+测试要求见[验收规则](agents/testing.md)，调用见[tests](../tests/README.md)。
 
-本期输出边界为 output ring，测试用 `dada_dbnull` 消费；落盘、FPGA 管理和下游汇合
-不在当前开发范围。具体顺序以[路线图](superpowers/plans/2026-09-12-multi-server-control-roadmap.md)为准。
+## 开发与远端隔离
 
-## 使用与维护
-
-- 用户输入和实例生成：[配置指南](control/configuration.md)。
-- 控制状态与失败策略：[生命周期接口](control/lifecycle.md)。
-- 任务身份与验收记录：[任务台账](control/task-ledger.md)。
-- 文档只保留用户阅读或后续开发、测试需要的内容；不重复维护旧单机实验汇总。
-- 本分支与 `codex/pipeline-architecture` 隔离；原始测试证据与冻结身份不随文档整理改写。
+- 保留 `codex/pipeline-architecture`、GPU/接收消融分支及其脏修改；未经批准不合并、
+  rebase 或回移。共同修复独立审查、分别验证，用户决定 commit/push/merge。
+- 多服务器功能源码使用 `/home/user/wy/rdma_dada-multiserver`，构建放
+  `/home/user/wy/build-multiserver/`，运行目录为
+  `/home/user/wy/multiserver-runs/<run_id>/`，结果放
+  `/home/user/wy/task8c-multiserver-results/`；不覆盖论文 canonical 源码或旧结果。
+- 目录隔离不等于硬件隔离。远程运行前核对共享 NIC/CPU/GPU/RAM/IPC，论文补测优先，
+  不停止或清理其他任务。功能结果不自动提升到论文 accepted catalog。
