@@ -50,6 +50,7 @@ import uuid
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'scripts'))
+from multiserver_acceptance import NT_SUITES
 from multiserver.host_agent import PrivateRoot, instance_key
 from multiserver.ownership import _json as journal_encode
 from multiserver.processes import ProcessSupervisor, _private, _read_process
@@ -294,6 +295,10 @@ def check(config,context):
         return dict(supported=True,reason=None,coverage=[dict(server_id=j['job']['server_id'],
             gpu_id=j['job']['gpu_id'],station_ids=j['stations'],config_sha256=j['job']['config_sha256']) for j in jobs])
     host=load_deployment(config['host_deployment_path'])
+    if context.get('suite_id') in NT_SUITES:
+        if (host['runtime'].get('unpack_payload_storage')!='direct-compute-ring' or
+                host['runtime'].get('unpack_copy_mode')!='non-temporal'):
+            raise ValueError('NT campaign requires trusted direct/NT runtime selectors')
     installed=[i for i in host['instances'] if i['run_id']==context['run_id']]
     if not installed or any(i['bundle_id']!=context['bundle_id'] for i in installed):
         raise ValueError('receiver installed binding mismatch')
@@ -528,6 +533,66 @@ def read_fault_record(owner,snapshot,claim,processes,path):
                 proof=proof,artifact=dict(path=str(path),sha256=sha(path)))
 
 
+def read_processed_output(owner,processes,directory):
+    """One private first-commit record, bound to the current retained GPU child."""
+    directory=_safe_path(directory)
+    if read(directory/'owner.json')!=owner:raise ValueError('processed output owner mismatch')
+    path=directory/'gpu.first-output'
+    row=dict(owner=owner,process_identity=None,proof=None)
+    try:fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    except FileNotFoundError:return row
+    with os.fdopen(fd,'rb') as stream:
+        try:_private(stream.fileno())
+        except Exception as error:raise ValueError('unsafe processed output record') from error
+        raw=stream.read(65537)
+    if len(raw)>65536:raise ValueError('processed output record too large')
+    proof=_decode(raw)
+    gpu=[p for p in processes if p.get('role')=='gpu']
+    if len(gpu)!=1:raise ValueError('processed output GPU ledger missing or ambiguous')
+    process=gpu[0];fingerprint=process.get('process',{})
+    fields={'pid','start_ticks','boot_id','uid','pgid','sid'}
+    if (type(fingerprint) is not dict or set(fingerprint)!=fields or
+            any(type(fingerprint[k]) is not int or fingerprint[k]<0 for k in fields-{'boot_id'}) or
+            any(fingerprint[k]==0 for k in ('pid','pgid','sid')) or
+            type(fingerprint['boot_id']) is not str or not fingerprint['boot_id'] or
+            process.get('owner')!=owner or process.get('state')!='RUNNING' or
+            process.get('returncode') is not None or _read_process(fingerprint['pid'])!=fingerprint):
+        raise ValueError('processed output GPU identity is not current')
+    report=read(directory/'compiled/validation_report.json')
+    rings=read(directory/'compiled/ring_plan.json')['rings']
+    expected=dict(schema_version=1,pid=fingerprint['pid'],generation=owner['generation'],
+        config_id=report['config_id'],geometry_id=report['geometry_id'],
+        input_key=int(rings['compute']['key'],16),output_key=int(rings['output']['key'],16))
+    if (type(proof) is not dict or set(proof)!=set(expected)|{'output_bytes','published_blocks'} or
+            any(type(proof.get(k)) is not type(v) or proof[k]!=v for k,v in expected.items()) or
+            any(type(proof[k]) is not int or proof[k]<=0 for k in ('output_bytes','published_blocks')) or
+            proof['published_blocks']!=1):
+        raise ValueError('processed output proof binding/shape mismatch')
+    return dict(owner=owner,process_identity=dict(fingerprint,owner=owner,role='gpu'),proof=proof,
+                artifact=dict(path=str(path),sha256=hashlib.sha256(raw).hexdigest()))
+
+
+def receiver_health(config,context):
+    if context.get('require_processed_output') is not True:return dict(senders=[])
+    host=load_deployment(config['host_deployment_path'])
+    root=PrivateRoot(host['root'])
+    rows=[]
+    try:
+        for installed in host['instances']:
+            if installed['run_id']!=context['run_id']:continue
+            snapshot=root.read('instance-'+instance_key(installed))
+            if snapshot is None:continue
+            owner=snapshot['owner']
+            if (set(owner)!= {'run_id','bundle_id','server_id','gpu_id','observation_sha256','generation'} or
+                    any(owner[k]!=installed[k] for k in owner if k!='generation')):
+                raise ValueError('foreign processed output receiver owner')
+            processes=[read(path) for path in (Path(host['root'])/'processes').glob('*/launch.json')]
+            processes=[p for p in processes if p.get('owner')==owner]
+            rows.append(read_processed_output(owner,processes,Path(installed['resources']['run_dir'])))
+        return dict(senders=[],processed_outputs=rows)
+    finally:root.close()
+
+
 def receiver_collect(config,context,cleanup=False):
     host=load_deployment(config['host_deployment_path'])
     negative=[];targets=[];fault_records=[]
@@ -556,12 +621,16 @@ def receiver_collect(config,context,cleanup=False):
             if row is None:raise ValueError('owner claim absent')
             record=_decode(row[0].encode('utf-8'))
             clean=clean and record['released'] and snapshot['cleanup']=='CONFIRMED'
-            processes=[]
+            processes=[];process_artifacts={}
             process_root=Path(host['root'])/'processes'
             for path in process_root.glob('*/launch.json'):
                 process=read(path)
                 if process['owner']==owner:
                     processes.append(process)
+                    if process['role'] in ('unpack','gpu') and context.get('suite_id') in NT_SUITES:
+                        artifact=dict(path=str(path),sha256=sha(path))
+                        process_artifacts[process['role']+'.argv']=artifact
+                        artifacts.append(artifact)
                     if process['state'] not in ('EXITED','NOT_STARTED') or (process['state']=='EXITED' and type(process['returncode']) is not int):
                         clean=False
             audit.append(dict(snapshot=snapshot,claim=record,processes=processes))
@@ -570,6 +639,23 @@ def receiver_collect(config,context,cleanup=False):
                 prepare_count=sum(a['command']['operation']=='prepare' for a in actions),
                 start_count=sum(a['command']['operation']=='start' for a in actions)))
             directory=Path(record['resources']['run_dir'])
+            if context.get('suite_id') in NT_SUITES and not cleanup:
+                evidence=dict(owner=owner,processes=processes,ipc=host['runtime']['ipc'],
+                    final_complete=snapshot['state']=='COMPLETED',artifacts=process_artifacts)
+                names={'unpack.ready':'unpack_ready','unpack.result':'unpack_result',
+                    'gpu.result':'gpu_result','gpu.metrics':'gpu_metrics','memory-budget.json':'memory_budget',
+                    'live-memory.json':'live_memory',
+                    'compiled/validation_report.json':'validation_report','compiled/ring_plan.json':'ring_plan'}
+                for name,field in names.items():
+                    path=directory/name
+                    evidence[field]=read(path) if path.exists() else None
+                    if path.exists():
+                        artifact=dict(path=str(path),sha256=sha(path))
+                        evidence['artifacts'][name]=artifact;artifacts.append(artifact)
+                report=evidence['validation_report']
+                evidence['ids']={k:report[k] for k in ('config_id','geometry_id')} if report else None
+                evidence['rings']=evidence.pop('ring_plan')['rings'] if evidence['ring_plan'] else None
+                launches[-1]['runtime_evidence']=evidence
             if context['case']=='runtime_failure':
                 launches[-1].update(claim=record,processes=processes)
                 key=(owner['server_id'],owner['gpu_id'])
@@ -588,7 +674,7 @@ def receiver_collect(config,context,cleanup=False):
                 launches[-1].update(claim=record,processes=processes,ring_tokens=tokens,
                     ipc_absent=all((kind,key) not in objects for key in record['resources']['ipc_keys']
                                    for kind in ('shm','sem')))
-            for name in ('owner.json','receiver.result','unpack.result','gpu.result','fault.json',
+            for name in ('owner.json','receiver.result','unpack.result','gpu.result','gpu.first-output','fault.json',
                          'ring-raw.objects','ring-compute.objects','ring-output.objects'):
                 path=directory/name
                 if path.exists():artifacts.append(dict(path=str(path),sha256=sha(path)))
@@ -607,7 +693,17 @@ def receiver_collect(config,context,cleanup=False):
                 block_samples=context['samples_per_block']
                 expected_input=rings['compute']['block_bytes']*samples//block_samples
                 expected_output=rings['output']['block_bytes']*samples//block_samples
+                highest=unpack.get('station_highest_ordinals')
+                # This is an inference on the original input axis, NOT a GPU
+                # publication timestamp or measured continuous output frontier.
+                source_range=(dict(begin=0,end_exclusive=(min(highest)+1)*context['samples_per_packet'],
+                    basis='inferred_from_observed_highest',utc_start=context['observation']['utc_start'],
+                    sample_interval_ps=context['observation']['sample_interval_ps'])
+                    if type(highest) is list and highest and all(type(n) is int and n>=0 for n in highest) else None)
                 instances.append(dict(server_id=owner['server_id'],gpu_id=owner['gpu_id'],
+                    station_ids=unpack.get('station_ids'),station_accepted_packets=unpack['station_accepted_packets'],
+                    station_highest_ordinals=highest,source_sample_range=source_range,
+                    unpack_result_artifact=dict(path=str(directory/'unpack.result'),sha256=sha(directory/'unpack.result')),
                     unpack_output_bytes=unpack['emitted_bytes'],expected_input_bytes=expected_input,
                     expected_output_bytes=expected_output,expected_packets=report['derived']['expected_groups']*len(context['observation']['station_ids']),
                     published_blocks=gpu['published_blocks'],expected_blocks=(samples+block_samples-1)//block_samples,
@@ -697,7 +793,7 @@ def main():
             if not checked['supported']:raise ValueError('trusted same-daemon fault not armed')
             reply=dict(applied=True)
         elif operation=='arm':reply=dict(applied=True)
-        elif operation=='health':reply=dict(senders=[])
+        elif operation=='health':reply=receiver_health(config,context)
         elif operation=='retire':reply=receiver_retire(config)
         else:reply=receiver_collect(config,context,cleanup=operation=='cleanup')
         reply.update(identity=context['identity'],run_id=context['run_id'],role=config['role'])

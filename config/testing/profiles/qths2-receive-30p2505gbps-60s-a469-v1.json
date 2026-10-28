@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "profile_id": "qths2-receive-30p2505gbps-60s-a469-v1",
+  "target_host": "qths2",
+  "pipeline_stage": "receive",
+  "source_result": "/home/user/wy/task5-power-results-20261018/qths2-full-paper-profile-repeat-20261018T084131Z",
+  "runtime": {
+    "receiver_poll_cpu": 13,
+    "sink_cpu_list": "20",
+    "sender_source_port_101": 45871,
+    "sender_source_port_102": 55871,
+    "numa_node": 1,
+    "receiver_poll_batch": 32,
+    "receiver_wr_num": 1024,
+    "unpack_start_delay_seconds": 1
+  },
+  "geometry": {
+    "target_payload_gbps": 30.2505,
+    "duration_seconds": 60.0,
+    "raw_block_bytes": 50336832,
+    "raw_ring_blocks": 16
+  }
+}

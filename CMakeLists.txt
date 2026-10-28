@@ -515,7 +515,7 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} -B
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/unpack_copy_benchmark_test.py -v)
         foreach(multiserver_suite model deployment weights bundle store controller transport
-                ownership processes host pipeline_runtime disconnect_probe ipc_layout acceptance)
+                ownership processes host pipeline_runtime disconnect_probe ipc_layout acceptance campaign_fixture)
             add_test(
                 NAME multiserver_${multiserver_suite}_test
                 COMMAND ${Python3_EXECUTABLE} -B -m unittest discover

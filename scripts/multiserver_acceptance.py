@@ -2,7 +2,8 @@
 """Bounded MS-07 functional acceptance on HF (Python 3.8, standard library).
 
 Usage: python3 -B scripts/multiserver_acceptance.py --suite /absolute/suite.json
-       --output /feature/results/campaign [--resume]
+       --output /feature/results/campaign [--resume] [--normal-only]
+       [--normal-repetitions 2 3] [--continue-packet-loss]
 
 Only the production ObservationController dispatches pipeline lifecycle commands.
 The fixed tests/fixtures/multiserver_acceptance_peer.py owns finite senders and
@@ -39,6 +40,9 @@ Failure evidence separates PRODUCT_FAIL, INPUT_FAIL, HARNESS_FAIL and ENV_BLOCKE
 the summary preserves the first failure and counts every classification. Sender
 health is queried between bounded controller requests; any authoritative sender
 failure stops the whole observation, unlike an isolated GPU runtime failure.
+Explicit normal NT packet-loss continuation requires complete native evidence
+and clean cleanup; affected runs and the summary remain FAIL. A selected subset
+never establishes independent three-repetition acceptance.
 """
 import argparse
 import copy
@@ -58,12 +62,22 @@ import tempfile
 try:
     from .multiserver.controller import ObservationController, ControllerError
     from .multiserver.transport import SSHHostAdapter, _decode
+    from .multiserver.pipeline_runtime import validate_unpack_evidence, validate_gpu_registration, direct_memory_budget
 except ImportError:
     from multiserver.controller import ObservationController, ControllerError
     from multiserver.transport import SSHHostAdapter, _decode
+    from multiserver.pipeline_runtime import validate_unpack_evidence, validate_gpu_registration, direct_memory_budget
 
 CASES = ('single', 'samehost_equal', 'samehost_extra', 'all_ready', 'prepare_rollback',
          'finite_eod', 'manual_graceful', 'manual_force', 'runtime_failure', 'disconnect_reconnect')
+P3_CAMPAIGN = 'p3-four-instance-functional-v1'
+P3_30G_SUITE = 'p3-four-instance-30g-a125-v1'
+P3_NT_SUITE = 'p3-four-instance-30g-a125-direct-nt-v1'
+P3_NORMAL_NT_SUITE = 'p3-four-instance-30g-a125-direct-nt-normal-v1'
+P3_QTHS1_NT_SUITE = 'p3-qths1-two-instance-a125-direct-nt-60s-v1'
+NT_SUITES = (P3_NT_SUITE, P3_NORMAL_NT_SUITE, P3_QTHS1_NT_SUITE)
+P3_CASES = ('all_ready','prepare_rollback','manual_graceful','manual_force',
+            'runtime_failure','disconnect_reconnect')
 LIMIT = 1024 * 1024
 
 
@@ -82,6 +96,21 @@ class SenderFailure(AcceptanceFailure):
     """A configured input sender failed while the transfer was active."""
     def __init__(self,detail):
         super().__init__('INPUT_FAIL',detail)
+
+
+class PacketLossFailure(AcceptanceFailure):
+    """Only packet deficits remain after complete normal-run evidence validation."""
+    def __init__(self,losses):
+        super().__init__('PRODUCT_FAIL','normal observation packet loss: '+json.dumps(losses,sort_keys=True))
+
+
+def normal_repetition_selection(value):
+    if value is None:return [1,2,3]
+    if (type(value) is not list or not value or
+            any(type(n) is not int or n not in (1,2,3) for n in value) or
+            value!=sorted(set(value))):
+        raise ValueError('normal repetitions must be an increasing nonempty subset of 1 2 3')
+    return list(value)
 
 
 def failure_result(classification):
@@ -106,10 +135,10 @@ def canonical(value):
                        allow_nan=False)+'\n').encode('utf-8')
 
 
-def read_json(path):
+def read_json(path,limit=LIMIT):
     with Path(path).open('rb') as stream:
-        raw=stream.read(LIMIT+1)
-    if len(raw)>LIMIT:
+        raw=stream.read(limit+1)
+    if len(raw)>limit:
         raise ValueError('JSON exceeds acceptance limit')
     return _decode(raw)
 
@@ -125,10 +154,26 @@ def load_suite(value):
     canonical(suite)
     fields={'schema_version','suite_id','identity','endpoints','ssh_path','transport_timeout_seconds',
             'poll_interval_seconds','case_timeout_seconds','cleanup_timeout_seconds','cases'}
-    if set(suite)-{'fixture_endpoints'}!=fields or type(suite['schema_version']) is not int or suite['schema_version']!=1:
+    version=suite.get('schema_version')
+    if version==2:fields|={'campaign_id','required_cases'}
+    if set(suite)-{'fixture_endpoints'}!=fields or type(version) is not int or version not in (1,2):
         raise ValueError('invalid suite version/fields')
+    if version==2:
+        required=suite['required_cases']
+        expected_cases=('all_ready',) if suite['suite_id'] in (P3_NORMAL_NT_SUITE,P3_QTHS1_NT_SUITE) else P3_CASES
+        if (suite['campaign_id']!=P3_CAMPAIGN or type(required) is not list or
+                len(required)!=len(expected_cases) or any(type(c) is not str for c in required) or
+                set(required)!=set(expected_cases)):
+            raise ValueError('fixed P3 campaign and required cases declaration required')
+        if required!=list(expected_cases):
+            raise ValueError('fixed P3 normal-first required case order required')
     if type(suite['suite_id']) is not str or not re.fullmatch('[A-Za-z0-9_-]{1,80}',suite['suite_id']):
         raise ValueError('invalid suite ID')
+    if suite['suite_id'] in NT_SUITES and version!=2:
+        raise ValueError('NT campaign requires its fixed schema2 suite declaration')
+    if suite['suite_id']==P3_QTHS1_NT_SUITE and (set(suite['endpoints'])!={'qths1'} or
+            set(suite.get('fixture_endpoints',{}))!={'qths1','qtpulsar1','qtpulsar2'}):
+        raise ValueError('qths1-only requires exactly qths1 and both sender endpoints')
     identity=suite['identity']
     if (type(identity) is not dict or set(identity)!={'source_revision','source_manifest_sha256','build_id'} or
             any(type(v) is not str or not v for v in identity.values()) or
@@ -168,6 +213,10 @@ def load_suite(value):
             runs.add(item['run_id'])
             for field in ('bundle_path','global_path'):
                 _absolute(item[field])
+    if version==2 and names!=set(expected_cases):
+        raise ValueError('campaign cases must match fixed required cases')
+    if version==2 and [case['name'] for case in suite['cases']]!=list(expected_cases):
+        raise ValueError('fixed P3 normal-first case order required')
     return suite
 
 
@@ -251,7 +300,9 @@ class PeerFixture:
                 type(row['returncode']) is int and row['returncode']!=0 for row in senders)
                 else 'HARNESS_FAIL')
             return dict(identity=context['identity'],healthy=bool(senders) and not failures and not bad,
-                        senders=senders,failures=failures or bad,failure_classification=classification)
+                        senders=senders,failures=failures or bad,failure_classification=classification,
+                        processed_outputs=[row for report in reports if report['role']=='receiver'
+                                           for row in report.get('processed_outputs',[])])
         if operation=='cleanup':
             flags=('processes_gone','resources_gone','descendants_gone','host_supervisors_gone','sender_processes_gone')
             return dict(identity=context['identity'],**{k:not failures and all(r.get(k) is True for r in reports) for k in flags},
@@ -262,9 +313,25 @@ class PeerFixture:
 
 
 class AcceptanceRunner:
-    def __init__(self,suite,output,*,host_adapter=None,fixture=None,resume=False,
+    def __init__(self,suite,output,*,host_adapter=None,fixture=None,resume=False,normal_only=False,
+                 normal_repetitions=None,continue_packet_loss=False,
                  utc_now=None,monotonic_ns=None,sleep=time.sleep):
         self.suite=load_suite(suite)
+        if type(normal_only) is not bool:raise ValueError('normal_only must be boolean')
+        if normal_only and self.suite['schema_version']!=2:
+            raise ValueError('normal-only requires the complete schema2 campaign')
+        if self.suite['suite_id']==P3_QTHS1_NT_SUITE and not normal_only:
+            raise ValueError('qths1-only requires --normal-only')
+        if self.suite['suite_id']==P3_NORMAL_NT_SUITE and not normal_only:
+            raise ValueError('normal-only suite requires --normal-only')
+        self.normal_only=normal_only
+        self.normal_repetitions=normal_repetition_selection(normal_repetitions)
+        if normal_repetitions is not None and not normal_only:
+            raise ValueError('normal repetitions require --normal-only')
+        if (type(continue_packet_loss) is not bool or
+                (continue_packet_loss and (not normal_only or self.suite['suite_id'] not in NT_SUITES))):
+            raise ValueError('packet-loss continuation requires the normal-only NT campaign')
+        self.continue_packet_loss=continue_packet_loss
         self.output=Path(output).absolute()
         self.adapter=host_adapter
         self.fixture=fixture
@@ -279,6 +346,43 @@ class AcceptanceRunner:
         self._senders_armed=False
         self._active_context=None
         self._host_trace=[]
+        self._awaiting_ready=False
+
+    def _binding(self,case,item):
+        result=dict(suite_id=self.suite['suite_id'],identity=self.suite['identity'],
+                    suite_sha256=hashlib.sha256(canonical(self.suite)).hexdigest(),
+                    case=case['name'],repetition=item,
+                    inputs_sha256=hashlib.sha256(canonical(self.inputs[item['run_id']])).hexdigest())
+        if self.normal_only:result['normal_only']=True
+        result.update({k:v for k,v in self._mode().items() if k!='normal_only'})
+        return result
+
+    def _mode(self):
+        mode=dict(normal_only=self.normal_only)
+        if getattr(self,'normal_repetitions',[1,2,3])!=[1,2,3]:mode['normal_repetitions']=self.normal_repetitions
+        if getattr(self,'continue_packet_loss',False):mode['continue_packet_loss']=True
+        return mode
+
+    def _cached_result(self,case,item,path):
+        result=read_json(path)
+        if (result.get('case')!=case['name'] or result.get('run_id')!=item['run_id'] or
+                canonical(result.get('binding'))!=canonical(self._binding(case,item)) or
+                result.get('input_identities')!=self.inputs[item['run_id']]['input_identities']):
+            raise ValueError('cached result binding mismatch: '+item['run_id'])
+        if result.get('duration')!=self.inputs[item['run_id']].get('duration'):
+            raise ValueError('cached duration provenance mismatch: '+item['run_id'])
+        if (self.suite['schema_version']==2 and case['name'] in ('manual_graceful','manual_force') and
+                result.get('TEST_RESULT')=='PASS' and self._processed_outputs(result['final_status'],
+                    {'processed_outputs':result.get('processed_output_before_stop')}) is None):
+            raise ValueError('cached processed output proof is incomplete')
+        if (self.suite['schema_version']==2 and result.get('TEST_RESULT')=='PASS' and
+                (self.suite['suite_id'] in NT_SUITES or
+                 case['name'] not in ('prepare_rollback','manual_graceful','manual_force'))):
+            self._verify_collection(result['collection'],result['final_status'],case['name'])
+        if result.get('first_failure') and result['first_failure'].get('type')=='PacketLossFailure':
+            if not self._can_continue_packet_loss(result):
+                raise ValueError('cached packet-loss continuation evidence invalid')
+        return result
 
     def _event(self,kind,**data):
         value=dict(event=kind,monotonic_ns=self.monotonic_ns(),**data)
@@ -300,7 +404,7 @@ class AcceptanceRunner:
             result=self.controller.execute(request)
         except ControllerError as error:
             if error.code=='MISSED_START':
-                raise AcceptanceFailure('ENV_BLOCKED',str(error)) from error
+                raise AcceptanceFailure('HARNESS_FAIL' if self.suite['suite_id'] in NT_SUITES else 'ENV_BLOCKED',str(error)) from error
             raise
         self._event('controller_reply',result=result)
         return result['status']
@@ -329,9 +433,11 @@ class AcceptanceRunner:
     def _until(self,predicate,timeout):
         deadline=self.monotonic_ns()+int(timeout*1e9)
         while True:
+            if self._awaiting_ready:self._schedule_gate(self._active_context)
             self._sender_health()
             status=self._reconcile()
             self._sender_health()
+            if self._awaiting_ready:self._schedule_gate(self._active_context)
             if predicate(status):return status
             if status['phase']=='FINISHED':
                 raise AcceptanceFailure('PRODUCT_FAIL','unexpected terminal lifecycle '+str(status['result']))
@@ -340,6 +446,12 @@ class AcceptanceRunner:
                 raise AcceptanceFailure(classification,'functional lifecycle deadline exceeded')
             self.sleep(self.suite['poll_interval_seconds'])
 
+    def _schedule_gate(self,document):
+        if self.suite['suite_id'] not in NT_SUITES:return
+        start=datetime.datetime.strptime(document['observation']['utc_start'],'%Y-%m-%d-%H:%M:%S').replace(tzinfo=datetime.timezone.utc)
+        if self.utc_now()>=start:
+            raise AcceptanceFailure('HARNESS_FAIL','scheduling: original UTC reached before all READY/start dispatch')
+
     def _sender_health(self):
         if self._senders_armed:
             report=self._fixture('health',self._active_context)
@@ -347,6 +459,62 @@ class AcceptanceRunner:
                 if report.get('failure_classification')=='INPUT_FAIL':
                     raise SenderFailure('configured Station sender failed; abort whole transfer')
                 raise AcceptanceFailure('HARNESS_FAIL','sender health observation is missing or uncertain')
+            return report
+
+    def _processed_outputs(self,status,report):
+        expected={(i['server_id'],i['gpu_id']):dict(run_id=status['run_id'],bundle_id=status['bundle_id'],
+            server_id=i['server_id'],gpu_id=i['gpu_id'],observation_sha256=i['observation_sha256'],
+            generation=i['generation']) for i in status['instances']}
+        rows=report.get('processed_outputs')
+        if type(rows) is not list:raise AcceptanceFailure('HARNESS_FAIL','processed output projection missing')
+        seen=set();complete=True
+        for row in rows:
+            owner=row.get('owner',{});key=(owner.get('server_id'),owner.get('gpu_id'))
+            if key not in expected or key in seen or canonical(owner)!=canonical(expected[key]):
+                raise AcceptanceFailure('HARNESS_FAIL','processed output owner is duplicate, stale or foreign')
+            seen.add(key)
+            proof=row.get('proof')
+            if proof is None:complete=False;continue
+            identity=row.get('process_identity',{});integers=('pid','start_ticks','uid','pgid','sid')
+            if (set(identity)!=set(integers)|{'owner','role','boot_id'} or
+                    canonical(identity.get('owner'))!=canonical(owner) or identity.get('role')!='gpu' or
+                    any(type(identity.get(k)) is not int or identity[k]<0 for k in integers) or
+                    any(identity.get(k)==0 for k in ('pid','pgid','sid')) or
+                    type(identity.get('boot_id')) is not str or not identity['boot_id']):
+                raise AcceptanceFailure('HARNESS_FAIL','processed output process identity malformed')
+            fields={'schema_version','pid','generation','config_id','geometry_id','input_key','output_key',
+                    'output_bytes','published_blocks'}
+            artifact=row.get('artifact',{})
+            if (type(proof) is not dict or set(proof)!=fields or
+                    any(type(proof.get(k)) is not int or proof[k]<=0 for k in
+                        ('schema_version','pid','input_key','output_key','output_bytes','published_blocks')) or
+                    proof['schema_version']!=1 or proof['published_blocks']!=1 or proof['pid']!=identity['pid'] or
+                    proof['generation']!=owner['generation'] or
+                    any(type(proof.get(k)) is not str or len(proof[k])!=64 or
+                        any(c not in '0123456789abcdef' for c in proof[k]) for k in ('config_id','geometry_id')) or
+                    set(artifact)!={'path','sha256'} or type(artifact.get('path')) is not str or
+                    not os.path.isabs(artifact['path']) or type(artifact.get('sha256')) is not str or
+                    len(artifact['sha256'])!=64 or any(c not in '0123456789abcdef' for c in artifact['sha256'])):
+                raise AcceptanceFailure('HARNESS_FAIL','processed output proof malformed or nonpositive')
+        return copy.deepcopy(rows) if complete and seen==set(expected) and len(expected)==4 else None
+
+    def _wait_processed_outputs(self):
+        deadline=self.monotonic_ns()+int(self.suite['case_timeout_seconds']*1e9)
+        self._active_context['require_processed_output']=True
+        try:
+            while True:
+                status=self._reconcile()
+                if not all(i['fresh'] and i['state']=='RUNNING' for i in status['instances']):
+                    raise AcceptanceFailure('PRODUCT_FAIL','processed output requires all four current live instances')
+                rows=self._processed_outputs(status,self._sender_health())
+                if rows is not None:
+                    self.evidence['processed_output_before_stop']=rows
+                    self._event('processed_output_before_stop',instances=rows)
+                    return
+                if self.monotonic_ns()>=deadline:
+                    raise AcceptanceFailure('PRODUCT_FAIL','processed output proof deadline exceeded')
+                self.sleep(self.suite['poll_interval_seconds'])
+        finally:self._active_context.pop('require_processed_output',None)
 
     @staticmethod
     def _topology(name,bundle):
@@ -362,7 +530,61 @@ class AcceptanceRunner:
             return 'case requires at least two independent participants'
         return None
 
-    def _verify_collection(self,collection,status,name):
+    def _campaign_geometry(self,bundle,document):
+        assignments=document['assignments'];items=bundle['instances']
+        order=[(i['server_id'],i['gpu_id']) for i in items]
+        hosts=list(dict.fromkeys(i['server_id'] for i in assignments))
+        wanted=[(host,gpu) for host in hosts for gpu in (0,1)]
+        channels=document['channels'];observation=document['observation']
+        stations=observation['station_ids']
+        qths1_only=self.suite['suite_id']==P3_QTHS1_NT_SUITE
+        channel_counts=[4,4] if qths1_only else [4,4,4,3]
+        nchan=8 if qths1_only else 15
+        station_count=125 if self.suite['suite_id'] in (P3_30G_SUITE,)+NT_SUITES else 4
+        if ((hosts!=['qths1'] if qths1_only else len(hosts)!=2) or order!=wanted or
+                [i['assignment'] for i in items]!=assignments or
+                [a['nchan'] for a in assignments]!=channel_counts or
+                [a['first_channel_id'] for a in assignments]!=
+                    [channels['first_channel_id']+4*i for i in range(len(channel_counts))] or
+                (qths1_only and channels['first_channel_id']!=100) or
+                channels['nchan']!=nchan or channels['channel_spacing_hz']!=1_000_000 or
+                channels['first_center_frequency_hz']+7*channels['channel_spacing_hz']!=1_300_000_000 or
+                document['metadata']['telescope']!='CA' or len(stations)!=station_count or
+                (station_count==125 and stations!=list(range(1000,1125))) or
+                observation['npol']!=1 or observation['sample_interval_ps']!=1_000_000 or
+                Decimal(observation['duration_seconds']) not in
+                    ((Decimal('60.000256'),) if qths1_only else (Decimal('16.777728'),Decimal('60.000256'))) or
+                document['wire']['samples_per_packet']!=512 or
+                document['time_grid']['samples_per_block']!=16384 or
+                bundle['weights']['source_shape']!=[nchan,1,station_count,2,2] or bundle['weights']['dtype']!='|i1' or
+                document['processing']['product']!='POWER' or
+                document['processing']['integration']!={'length':128,'operation':'MEAN'} or
+                any(i['deployment']['consumer']['type']!='DADA_DBNULL' or
+                    i['deployment']['storage']['enabled'] is not False for i in items)):
+            raise ValueError('four-instance campaign geometry/workload mismatch')
+        if self.suite['suite_id'] in NT_SUITES:
+            execution=dict(worker_count=2,cuda_mode='STAGED_PIPELINE',cuda_slots=2,
+                receiver_poll_batch=32,receiver_wr_num=1024,unpack_window_blocks=27,unpack_queue_capacity=64,
+                unpack_reorder_horizon_groups=416)
+            for item in items:
+                profile=item['deployment']
+                if (profile['ring_counts']!={'raw':8,'compute':48,'output':48} or
+                        any(profile['execution'].get(k)!=v for k,v in execution.items())):
+                    raise ValueError('four-instance NT ring/execution geometry mismatch')
+                if qths1_only:
+                    start=12*item['gpu_id']
+                    if (profile['cpu']!=dict(receiver=[start],unpack=[start+1,start+2],gpu=[start+3],
+                            sink=[start+4],control=[start+5],workers=[start+6,start+7]) or
+                            any(value!=item['gpu_id'] for value in profile['numa'].values()) or
+                            profile['flow']['match']!={'destination_ip':'174.0.1.111',
+                                'destination_port':10000+item['gpu_id'],'protocol':'UDP'}):
+                        raise ValueError('qths1-only fixed CPU/NUMA/flow geometry mismatch')
+        return order
+
+    def _verify_collection(self,collection,status,name,*,allow_packet_loss=False):
+        losses=[]
+        if allow_packet_loss and (name!='all_ready' or self.suite['suite_id'] not in NT_SUITES):
+            raise ValueError('packet loss requires normal NT evidence')
         expected={(i['server_id'],i['gpu_id']):i for i in status['instances']}
         rows=collection['instances']
         if len({(i['server_id'],i['gpu_id']) for i in rows})!=len(rows):
@@ -374,9 +596,34 @@ class AcceptanceRunner:
         for item in rows:
             if (item['server_id'],item['gpu_id']) not in expected:
                 raise ValueError('foreign count evidence')
+            if normal and self.suite['schema_version']==2:
+                document=self.inputs[status['run_id']]['global_document']
+                observation=document['observation'];packet=document['wire']['samples_per_packet']
+                groups=int(Decimal(observation['duration_seconds'])*10**12/(
+                    observation['sample_interval_ps']*packet))
+                stations=observation['station_ids']
+                counts=item.get('station_accepted_packets');highest=item.get('station_highest_ordinals')
+                wanted_range=dict(begin=0,end_exclusive=groups*packet,basis='inferred_from_observed_highest',
+                    utc_start=observation['utc_start'],sample_interval_ps=observation['sample_interval_ps'])
+                if (item.get('station_ids')!=stations or type(counts) is not list or len(counts)!=len(stations) or
+                        any(type(n) is not int or (not 0<n<=groups if allow_packet_loss else n!=groups) for n in counts) or
+                        type(highest) is not list or len(highest)!=len(stations) or
+                        any(type(n) is not int or n!=groups-1 for n in highest) or
+                        item.get('source_sample_range')!=wanted_range or
+                        item.get('expected_packets')!=groups*len(stations)):
+                    raise AcceptanceFailure('PRODUCT_FAIL','per-Station packet or inferred source-sample closure mismatch')
+                if allow_packet_loss:
+                    accepted=sum(counts);missing=groups*len(stations)-accepted
+                    if item.get('receiver_packets')!=accepted or item.get('unpack_packets')!=accepted:
+                        raise ValueError('packet deficit differs from per-Station counts')
+                    owner={k:expected[(item['server_id'],item['gpu_id'])].get(k,status.get(k)) for k in
+                        ('run_id','bundle_id','server_id','gpu_id','observation_sha256')}
+                    self._verify_loss_senders(item,stations,groups,owner)
+                    if missing:
+                        losses.append(dict(server_id=item['server_id'],gpu_id=item['gpu_id'],missing_packets=missing))
             if normal and (any(type(item.get(k)) is not int or item[k]<=0 for k in
                               ('sender_packets','receiver_packets','unpack_packets','input_bytes','output_bytes')) or
-                           item['sender_packets']!=item['receiver_packets'] or
+                           (not allow_packet_loss and item['sender_packets']!=item['receiver_packets']) or
                            item['receiver_packets']!=item['unpack_packets'] or
                            item['sender_packets']!=item.get('expected_packets') or
                            item['input_bytes']!=item.get('unpack_output_bytes') or
@@ -394,10 +641,171 @@ class AcceptanceRunner:
                     item['prepare_count']!=1 or (normal and item['start_count']!=1)):
                 raise ValueError('duplicate launch or wrong owner generation')
             seen.add(key)
+            if self.suite['suite_id'] in NT_SUITES:
+                counts=next((r for r in rows if (r['server_id'],r['gpu_id'])==key),None)
+                self._verify_nt_launch(item,owned[key],status,name,collection['artifacts'],counts=counts,
+                    allow_packet_loss=allow_packet_loss)
         for artifact in collection['artifacts']:
             _absolute(artifact['path'])
             if not re.fullmatch('[0-9a-f]{64}',artifact['sha256']):raise ValueError('invalid artifact SHA')
         if not collection['artifacts']:raise ValueError('raw artifact evidence missing')
+        if losses:raise PacketLossFailure(losses)
+
+    def _verify_loss_senders(self,row,stations,groups,owner):
+        # Recheck retained sender facts too: resume must not trust a prior verdict.
+        senders=row.get('sender_stats');seen=[]
+        if type(senders) is not list or not senders:raise ValueError('packet-loss sender evidence missing')
+        for sender in senders:
+            ids=sender['station_ids'];stats=sender['stats'];counts=stats['station_counts']
+            expected=groups*len(ids)
+            payload,remainder=divmod(row['expected_input_bytes'],groups*len(stations))
+            identity=sender['identity'];sender_owner=identity['owner']
+            if (sender['schema_version']!=3 or
+                    any(sender_owner.get(k)!=v for k,v in owner.items()) or
+                    type(sender_owner.get('generation')) is not str or not sender_owner['generation'] or
+                    any(type(identity.get(k)) is not int or identity[k]<=0 for k in ('pid','pgid','sid','start_ticks')) or
+                    type(identity.get('uid')) is not int or identity['uid']<0 or
+                    type(identity.get('boot_id')) is not str or not identity['boot_id'] or
+                    type(identity.get('role')) is not str or not identity['role'].startswith('sender-') or
+                    sender['server_id']!=row['server_id'] or sender['gpu_id']!=row['gpu_id'] or
+                    sender['state']!='EXITED' or type(sender['returncode']) is not int or sender['returncode']!=0 or
+                    type(sender['groups']) is not int or sender['groups']!=groups or
+                    type(sender['expected_packets']) is not int or sender['expected_packets']!=expected or
+                    remainder or payload<=0 or type(sender['expected_payload_bytes']) is not int or
+                    sender['expected_payload_bytes']!=expected*(payload+32) or
+                    stats['station_ids']!=ids or [c['station_id'] for c in counts]!=ids or
+                    any(type(c.get(k)) is not int or c[k]!=groups for c in counts for k in ('sent_packets','scheduled_packets')) or
+                    any(type(stats.get(k)) is not int or stats[k]!=v for k,v in
+                        (('sent_packets',expected),('scheduled_packets',expected),('failed_packets',0),
+                         ('payload_bytes',sender['expected_payload_bytes'])))):
+                raise ValueError('packet-loss sender closure invalid')
+            seen.extend(ids)
+        if sorted(seen)!=stations or len(set(seen))!=len(seen):raise ValueError('packet-loss sender coverage invalid')
+
+    def _verify_nt_launch(self,launch,instance,status,name,artifacts,*,counts=None,allow_packet_loss=False):
+        proof=launch.get('runtime_evidence')
+        if type(proof) is not dict:raise ValueError('NT runtime evidence missing')
+        owner={k:instance[k] if k in instance else status[k] for k in
+            ('run_id','bundle_id','server_id','gpu_id','observation_sha256','generation')}
+        if proof.get('owner')!=owner:raise ValueError('NT evidence owner mismatch')
+        processes=proof.get('processes',[])
+        unpack_processes=[p for p in processes if p.get('role')=='unpack']
+        if len(unpack_processes)>1:raise ValueError('NT duplicate unpack process evidence')
+        unpack=unpack_processes[0] if unpack_processes else None
+        if unpack is None:
+            if name=='prepare_rollback' and instance['state']=='FAILED':return
+            raise ValueError('NT unpack process evidence missing')
+        ids=proof['ids'];rings=proof['rings']
+        inputs=self.inputs[status['run_id']]
+        profile=next(i['deployment'] for i in inputs['bundle']['instances']
+            if (i['server_id'],i['gpu_id'])==(instance['server_id'],instance['gpu_id']))
+        if any(rings[r]['blocks']!=profile['ring_counts'][r] or
+                int(rings[r]['key'],16)!=int(profile['rings'][r+'_key'],16) for r in rings):
+            raise ValueError('NT ring evidence differs from installed profile')
+        budget=direct_memory_budget(proof['validation_report'],rings,profile,proof['ipc'])
+        if proof['memory_budget']!=budget:raise ValueError('NT memory budget evidence mismatch')
+        live=proof.get('live_memory')
+        host_reserved=sum(i['deployment']['reservation']['host_ram_bytes'] for i in inputs['bundle']['instances']
+            if i['server_id']==instance['server_id'])
+        if (type(live) is not dict or any(type(live.get(k)) is not int or live[k]<0 for k in
+                ('host_available_bytes','host_reserved_bytes','gpu_free_bytes')) or
+                live['host_reserved_bytes']!=host_reserved or live['host_available_bytes']<host_reserved or
+                live['gpu_free_bytes']<max(profile['reservation']['gpu_vram_bytes'],budget['recommended_free_device_bytes'])):
+            raise ValueError('NT live memory evidence missing or below declared host/GPU budget')
+        argv=unpack['argv']
+        if unpack.get('owner')!=owner or any(argv.count(flag)!=1 or argv.index(flag)+1>=len(argv) or
+                argv[argv.index(flag)+1]!=value for flag,value in
+                (('--payload-storage','direct-compute-ring'),('--copy-mode','non-temporal'))):
+            raise ValueError('NT actual unpack argv mismatch')
+        def bound(value,process,role):
+            expected=dict(ids,input_key=int(rings['compute' if role=='gpu' else 'raw']['key'],16),
+                output_key=int(rings['output' if role=='gpu' else 'compute']['key'],16),
+                pid=process['process']['pid'],schema_version=1)
+            if type(value) is not dict or any(type(value.get(k)) is not type(v) or value.get(k)!=v for k,v in expected.items()):
+                raise ValueError('NT lifecycle evidence identity mismatch')
+        bound(proof['unpack_ready'],unpack,'unpack')
+        validate_unpack_evidence(proof['unpack_ready'],'direct-compute-ring','non-temporal',ready=True)
+        required={'unpack.ready','unpack.argv','gpu.argv','compiled/validation_report.json',
+            'compiled/ring_plan.json','memory-budget.json','live-memory.json'}
+        if instance['state']=='COMPLETED':
+            if proof.get('final_complete') is not True:
+                raise ValueError('NT completed instance lacks final completeness evidence')
+            gpu=next(p for p in processes if p['role']=='gpu')
+            if gpu.get('owner')!=owner:raise ValueError('NT GPU process owner mismatch')
+            if any(p.get('state')!='EXITED' or p.get('returncode')!=0 for p in (unpack,gpu)):
+                raise ValueError('NT completed worker lacks clean exit evidence')
+            bound(proof['unpack_result'],unpack,'unpack');bound(proof['gpu_result'],gpu,'gpu')
+            if proof['unpack_result'].get('ok') is not True or proof['gpu_result'].get('ok') is not True:
+                raise ValueError('NT failed worker cannot establish completeness')
+            validate_unpack_evidence(proof['unpack_result'],'direct-compute-ring','non-temporal',
+                payload_bytes=proof['validation_report']['derived']['raw_record_bytes']-32)
+            validate_gpu_registration(proof['gpu_metrics'],rings['compute'],proof['gpu_result'],execution=profile['execution'])
+            document=inputs['global_document'];observation=document['observation']
+            packet=document['wire']['samples_per_packet'];block=document['time_grid']['samples_per_block']
+            groups=int(Decimal(observation['duration_seconds'])*10**12/(observation['sample_interval_ps']*packet))
+            samples=groups*packet;blocks=(samples+block-1)//block
+            input_bytes=rings['compute']['block_bytes']*samples//block
+            output_bytes=rings['output']['block_bytes']*samples//block
+            expected=dict(unpack_packets=groups*len(observation['station_ids']),unpack_output_bytes=input_bytes,
+                input_bytes=input_bytes,output_bytes=output_bytes,published_blocks=blocks,
+                expected_packets=groups*len(observation['station_ids']),expected_input_bytes=input_bytes,
+                expected_output_bytes=output_bytes,expected_blocks=blocks)
+            if allow_packet_loss:
+                accepted=counts['unpack_packets']
+                if type(accepted) is not int or not 0<accepted<=expected['unpack_packets']:
+                    raise ValueError('NT invalid packet deficit')
+                expected['unpack_packets']=accepted
+            if (type(counts) is not dict or any(type(counts.get(k)) is not int or counts[k]!=v for k,v in expected.items())
+                    or counts.get('eod') is not True):
+                raise ValueError('NT aggregate counts differ from frozen geometry')
+            actual=proof['unpack_result'];storage=actual['storage'];gpu_result=proof['gpu_result']
+            if allow_packet_loss:
+                for k,v in (('expected_station_packets',expected['expected_packets']),
+                        ('missing_station_packets',expected['expected_packets']-counts['unpack_packets']),
+                        ('received_records',counts['unpack_packets']),('duplicate_packets',0),('late_packets',0)):
+                    if type(storage.get(k)) is not int or storage[k]!=v:
+                        raise ValueError('NT packet-loss counters contradict accepted packets')
+            integers=((actual.get('expected_groups'),groups),(actual.get('emitted_bytes'),counts['unpack_output_bytes']),
+                (storage.get('accepted_packets'),counts['unpack_packets']),(storage.get('emitted_blocks'),blocks),
+                (storage.get('emitted_bytes'),counts['unpack_output_bytes']))
+            integers+=tuple((gpu_result.get(k),counts[k]) for k in ('input_bytes','output_bytes','published_blocks'))
+            accepted=actual.get('station_accepted_packets');highest=actual.get('station_highest_ordinals')
+            if (any(type(n) is not int or n!=v for n,v in integers) or
+                    actual.get('station_ids')!=observation['station_ids'] or
+                    type(accepted) is not list or len(accepted)!=len(observation['station_ids']) or
+                    any(type(n) is not int or (not 0<n<=groups if allow_packet_loss else n!=groups) for n in accepted) or
+                    accepted!=counts.get('station_accepted_packets') or
+                    type(highest) is not list or len(highest)!=len(accepted) or
+                    any(type(n) is not int or n!=groups-1 for n in highest) or
+                    highest!=counts.get('station_highest_ordinals') or
+                    any(actual.get(k) is not True for k in ('input_eod','eod')) or
+                    any(gpu_result.get(k) is not True for k in ('input_eod','output_eod'))):
+                raise ValueError('NT actual unpack/GPU counts or EOD contradict aggregate/frozen geometry')
+            required|={'unpack.result','gpu.result','gpu.metrics'}
+        elif proof.get('final_complete') is not False:
+            raise ValueError('NT stopped/failed instance cannot claim final completeness')
+        retained=proof.get('artifacts',{})
+        if not required<=set(retained) or any(a not in artifacts for a in retained.values()):
+            raise ValueError('NT raw evidence artifacts missing')
+
+    def _can_continue_packet_loss(self,result):
+        if not getattr(self,'continue_packet_loss',False):return False
+        failure=result.get('first_failure')
+        if (result.get('case')!='all_ready' or result.get('TEST_RESULT')!='FAIL' or
+                result.get('CLEANUP_RESULT')!='PASS' or not failure or
+                failure.get('type')!='PacketLossFailure' or failure.get('classification')!='PRODUCT_FAIL' or
+                failure.get('stage')!='functional' or result.get('failures')!=[failure]):return False
+        status=result.get('final_status',{});cleanup=result.get('cleanup_evidence',{})
+        if (status.get('phase')!='FINISHED' or status.get('result')!='PASS' or
+                status.get('unknown_instances')!=[] or not status.get('instances') or
+                any(i.get('state')!='COMPLETED' or i.get('possibly_owned') is not False or
+                    i.get('cleanup')!='CONFIRMED' for i in status['instances']) or
+                any(cleanup.get(k) is not True for k in
+                    ('processes_gone','descendants_gone','resources_gone','sender_processes_gone'))):return False
+        try:self._verify_collection(result['collection'],status,'all_ready',allow_packet_loss=True)
+        except PacketLossFailure:return True
+        except (ValueError,KeyError,TypeError,StopIteration):return False
+        return False
 
     def _verify_rollback_history(self,plan):
         target=(plan['server_id'],plan['gpu_id'])
@@ -411,6 +819,11 @@ class AcceptanceRunner:
         ready={tuple(e['instance']):e['report']['generation'] for e in self._host_trace[:index]
                if e['command']['operation']=='prepare' and e['report']['state']=='READY' and
                e['report']['outcome']=='APPLIED' and e['report']['generation'] is not None}
+        if self.suite['schema_version']==2:
+            earlier=[(a['server_id'],a['gpu_id']) for a in self._active_context['assignments']][:-1]
+            prepares=[e for e in self._host_trace[:index] if e['command']['operation']=='prepare']
+            if len(prepares)!=3 or [tuple(e['instance']) for e in prepares]!=earlier or set(ready)!=set(earlier):
+                raise AcceptanceFailure('PRODUCT_FAIL','rollback requires all three earlier participants READY')
         if not ready:
             raise AcceptanceFailure('PRODUCT_FAIL','rollback lacked a previously READY participant')
         for key,generation in ready.items():
@@ -476,6 +889,12 @@ class AcceptanceRunner:
                   gpu_id=selected[0]['gpu_id'],observation_sha256=selected[0]['observation_sha256']) if len(selected)==1 else None)
         if expected is None or canonical(binding)!=canonical(expected):
             raise AcceptanceFailure('HARNESS_FAIL','fault declaration does not match installed observation binding')
+        if self.suite['schema_version']==2:
+            repetitions=next(c['repetitions'] for c in self.suite['cases'] if c['name']=='runtime_failure')
+            repetition=next(index for index,item in enumerate(repetitions) if item['run_id']==run_id)
+            target=bundle['instances'][(0,2,3)[repetition]]
+            if (binding['server_id'],binding['gpu_id'])!=(target['server_id'],target['gpu_id']):
+                raise AcceptanceFailure('HARNESS_FAIL','runtime fault target does not match campaign repetition')
         return copy.deepcopy(plan)
 
     def _runtime_failed_target(self,status,plan,terminal=False):
@@ -564,7 +983,9 @@ class AcceptanceRunner:
         self._event('resume' if recover else 'begin',context=context)
         inputs=self.inputs[item['run_id']]
         bundle=inputs['bundle'];document=inputs['global_document']
+        self.evidence['binding']=self._binding(case,item)
         self.evidence['input_identities']=inputs['input_identities']
+        if 'duration' in inputs:self.evidence['duration']=inputs['duration']
         if not (directory/'inputs.json').exists():_write_new(directory/'inputs.json',inputs)
         context.update(bundle_id=bundle['bundle_id'],observation=document['observation'],
             bundle_manifest_sha256=inputs['input_identities']['bundle_manifest_sha256'],
@@ -584,6 +1005,7 @@ class AcceptanceRunner:
                 status=self._reconcile()
                 self.evidence['final_status']=status
             else:
+                self._schedule_gate(document)
                 reason=self._topology(case['name'],bundle)
                 if self.fixture is None:reason=reason or 'fixed acceptance peer not configured'
                 if reason:
@@ -602,10 +1024,12 @@ class AcceptanceRunner:
                     fault=self._configured_fault(checked.get('fault_targets',[]),bundle,document,item['run_id'])
                     self.evidence['configured_fault']=fault
                     context['target']=[fault['binding']['server_id'],fault['binding']['gpu_id']]
+                self._schedule_gate(document)
                 self.controller.register_run(item['run_id'],bundle,document)
                 self._event('registered',bundle_id=bundle['bundle_id'])
                 dispatched=True
                 fixture_used=True
+                self._awaiting_ready=True
                 status=self._request('prepare')
                 if case['name']=='prepare_rollback':
                     status=self._until(lambda s:s['phase']=='FINISHED',self.suite['case_timeout_seconds'])
@@ -615,9 +1039,12 @@ class AcceptanceRunner:
                     status=self._until(lambda s:s['phase']=='READY',self.suite['case_timeout_seconds'])
                     if not all(i['state']=='READY' and i['fresh'] for i in status['instances']):
                         raise ValueError('all-ready barrier absent')
+                    self._schedule_gate(document)
                     self._fixture('arm',context)
                     self._senders_armed=True
                     self._sender_health()
+                    self._schedule_gate(document)
+                    self._awaiting_ready=False
                     status=self._request('start')
                     if case['name']=='disconnect_reconnect':
                         self._until(lambda s:all(i['state']=='RUNNING' for i in s['instances']),
@@ -637,6 +1064,7 @@ class AcceptanceRunner:
                     if case['name'] in ('manual_graceful','manual_force'):
                         self._until(lambda s:all(i['state']=='RUNNING' for i in s['instances']),
                                     self.suite['case_timeout_seconds'])
+                        if self.suite['schema_version']==2:self._wait_processed_outputs()
                         self._request('stop','graceful' if case['name']=='manual_graceful' else 'force')
                     status=self._until(lambda s:s['phase']=='FINISHED',self.suite['case_timeout_seconds'])
                     wanted=('INTERRUPTED' if case['name'].startswith('manual_') else
@@ -647,7 +1075,7 @@ class AcceptanceRunner:
                 self.evidence['collection']=collection
                 if case['name']=='prepare_rollback' and collection.get('negative_fixtures')!=[self.evidence['negative_fixture']]:
                     raise AcceptanceFailure('HARNESS_FAIL','negative fixture identity changed after preflight')
-                self._verify_collection(collection,status,case['name'])
+                self._verify_collection(collection,status,case['name'],allow_packet_loss=self.continue_packet_loss)
                 if case['name']=='prepare_rollback':self._verify_rollback_resources(ready,collection)
                 if case['name']=='runtime_failure':self._verify_runtime_fault(fault,collection,status)
                 self.evidence['TEST_RESULT']='PASS'
@@ -655,6 +1083,7 @@ class AcceptanceRunner:
             self._failure(error,'functional')
             self.evidence['TEST_RESULT']=failure_result(self.evidence['FAILURE_CLASSIFICATION'])
         finally:
+            self._awaiting_ready=False
             self._senders_armed=False
             # BaseException deliberately leaves append-only intent for --resume;
             # never claim cleanup after an interrupted controller process.
@@ -688,9 +1117,17 @@ class AcceptanceRunner:
 
     def _preflight(self):
         # Validate every immutable binding before the first remote allocation.
+        if self.resume:
+            for summary in self.output.glob('summary-*.json'):
+                limit=LIMIT*sum(len(c['repetitions']) for c in self.suite['cases'])
+                for run in read_json(summary,limit=limit)['runs']:
+                    if not (self.output/run['run_id']/'result.json').is_file():
+                        raise ValueError('missing completed run evidence: '+run['run_id'])
         with tempfile.TemporaryDirectory(prefix='ms07-acceptance-bindings-') as scratch:
             controller=self._open(Path(scratch).resolve()/'validation.sqlite')
             try:
+                campaign_order=None
+                previous_utc=None
                 for case in self.suite['cases']:
                     for item in case['repetitions']:
                         saved=self.output/item['run_id']/'inputs.json'
@@ -701,13 +1138,51 @@ class AcceptanceRunner:
                                 input_identities=dict(bundle_sha256=hashlib.sha256(bundle_path.read_bytes()).hexdigest(),
                                     bundle_manifest_sha256=hashlib.sha256((Path(item['bundle_path'])/'MANIFEST.sha256').read_bytes()).hexdigest(),
                                     global_sha256=hashlib.sha256(Path(item['global_path']).read_bytes()).hexdigest()))
+                        if self.suite['schema_version']==2:
+                            order=self._campaign_geometry(inputs['bundle'],inputs['global_document'])
+                            if campaign_order is not None and order!=campaign_order:
+                                raise ValueError('four-instance campaign participant binding changed')
+                            campaign_order=order
+                        if self.suite['suite_id'] in NT_SUITES:
+                            utc=datetime.datetime.strptime(inputs['global_document']['observation']['utc_start'],
+                                '%Y-%m-%d-%H:%M:%S').replace(tzinfo=datetime.timezone.utc)
+                            if previous_utc is not None and (utc-previous_utc).total_seconds()!=120:
+                                raise ValueError('NT campaign frozen UTC slots must be 120 seconds apart')
+                            previous_utc=utc
+                            if not (self.resume and saved.exists()):
+                                path=Path(item['bundle_path']).parents[2]/'expectations.json'
+                                expectations=read_json(path);facts=expectations['environment_evidence']
+                                if ('normal_repetitions' in expectations and
+                                        (not self.normal_only or expectations['normal_repetitions']!=self.normal_repetitions)):
+                                    raise ValueError('generated normal repetition selection mismatch')
+                                if not re.fullmatch('[0-9a-f]{64}',facts['sha256']):raise ValueError('Phase0 identity missing')
+                                inputs['input_identities'].update(campaign_expectations_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                    phase0_sha256=facts['sha256'])
+                                if 'duration' in expectations:
+                                    duration=expectations['duration']
+                                    wanted=(dict(requested_seconds='60',effective_seconds='60.000256',
+                                        alignment='ceil_to_packet_group',padding_samples=256)
+                                        if inputs['global_document']['observation']['duration_seconds']=='60.000256' else
+                                        dict(requested_seconds='16.777728',effective_seconds='16.777728',
+                                            alignment='ceil_to_packet_group',padding_samples=0))
+                                    if duration!=wanted:raise ValueError('campaign duration provenance mismatch')
+                                    inputs['duration']=duration
+                                elif self.suite['suite_id']==P3_QTHS1_NT_SUITE:
+                                    raise ValueError('qths1-only duration provenance missing')
                         controller.register_run(item['run_id'],inputs['bundle'],inputs['global_document'])
                         if case['name']=='prepare_rollback':
                             target=(item['prepare_failure']['server_id'],item['prepare_failure']['gpu_id'])
                             order=[(i['server_id'],i['gpu_id']) for i in inputs['bundle']['instances']]
+                            if self.suite['schema_version']==2 and target!=order[-1]:
+                                raise ValueError('prepare failure target must be the last participant')
                             if target not in order or order.index(target)==0:
                                 raise ValueError('prepare failure target must be installed and follow a healthy participant')
                         self.inputs[item['run_id']]=inputs
+                # Check every reused final result before any lifecycle/fixture effect.
+                for case in self.suite['cases']:
+                    for item in case['repetitions']:
+                        path=self.output/item['run_id']/'result.json'
+                        if path.exists():self._cached_result(case,item,path)
             finally:controller.close()
 
     def run(self):
@@ -716,11 +1191,16 @@ class AcceptanceRunner:
         with lock_path.open('a+b') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             identity_path=self.output/'suite.json'
+            mode_path=self.output/'execution-mode.json'
+            mode=self._mode()
             if identity_path.exists():
                 if not self.resume:raise ValueError('campaign exists; explicit --resume required')
                 if read_json(identity_path)!=self.suite:raise ValueError('campaign immutable suite mismatch')
+                recorded=read_json(mode_path) if mode_path.exists() else dict(normal_only=False)
+                if canonical(recorded)!=canonical(mode):raise ValueError('campaign execution mode mismatch')
             else:
                 if self.resume:raise ValueError('cannot resume nonexistent campaign')
+                _write_new(mode_path,mode)
                 _write_new(identity_path,self.suite)
             self._preflight()
             if self.adapter is None:
@@ -729,12 +1209,14 @@ class AcceptanceRunner:
             if self.fixture is None and self.suite.get('fixture_endpoints'):
                 self.fixture=PeerFixture(self.suite)
             results=[];resumed_incomplete=False
-            for case in self.suite['cases']:
-                for item in case['repetitions']:
+            cases=[case for case in self.suite['cases'] if not self.normal_only or case['name']=='all_ready']
+            for case in cases:
+                for repetition,item in enumerate(case['repetitions'],1):
+                    if self.normal_only and repetition not in self.normal_repetitions:continue
                     directory=self.output/item['run_id']
                     path=directory/'result.json'
                     if path.exists():
-                        result=read_json(path)
+                        result=self._cached_result(case,item,path)
                     elif resumed_incomplete:
                         continue
                     else:
@@ -746,8 +1228,15 @@ class AcceptanceRunner:
                     result=dict(result,evidence_path=str(path.relative_to(self.output)),
                                 evidence_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
                     results.append(result)
-                    if result['CLEANUP_RESULT']=='FAIL':break
-                if results and results[-1]['CLEANUP_RESULT']=='FAIL':break
+                    if not self._can_continue_packet_loss(result) and (result['CLEANUP_RESULT']=='FAIL' or result['first_failure'] is not None or
+                            (self.suite['schema_version']==2 and
+                             (result['TEST_RESULT']!='PASS' or result['CLEANUP_RESULT']!='PASS'))):break
+                if results and not self.normal_only and (results[-1]['CLEANUP_RESULT']=='FAIL' or
+                        (self.suite['schema_version']==2 and (results[-1]['first_failure'] is not None or
+                         results[-1]['TEST_RESULT']!='PASS' or results[-1]['CLEANUP_RESULT']!='PASS')) or
+                        (self.suite['schema_version']==2 and case['name']=='all_ready' and
+                         (len(results)!=3 or any(r['TEST_RESULT']!='PASS' or
+                          r['CLEANUP_RESULT']!='PASS' or r['first_failure'] is not None for r in results)))):break
             retirement=dict(host_supervisors_gone=True,state='NOT_REQUIRED')
             if self.fixture is not None and any(r['CLEANUP_RESULT']!='NOT_REQUIRED' for r in results):
                 try:
@@ -758,7 +1247,13 @@ class AcceptanceRunner:
                         raise ValueError('batch host supervisor retirement unresolved')
                 except Exception as error:
                     retirement=dict(host_supervisors_gone=False,error=str(error))
-            full={c['name'] for c in self.suite['cases']}==set(CASES) and len(results)==30
+            required=('all_ready',) if self.normal_only else P3_CASES if self.suite['schema_version']==2 else CASES
+            expected={(case['name'],item['run_id']) for case in cases for repetition,item in enumerate(case['repetitions'],1)
+                      if not self.normal_only or repetition in self.normal_repetitions}
+            observed=[(result['case'],result['run_id']) for result in results]
+            complete=({c['name'] for c in cases}==set(required) and
+                  len(observed)==len(expected) and len(set(observed))==len(observed) and
+                  set(observed)==expected)
             failures=[failure for result in results for failure in result.get('failures',[])]
             if not retirement['host_supervisors_gone']:
                 failures.append(dict(stage='retirement',classification='HARNESS_FAIL',detail=retirement.get('error')))
@@ -766,13 +1261,24 @@ class AcceptanceRunner:
             first=next((r['first_failure'] for r in results if r['first_failure'] is not None),None)
             if first is None and failures:first=failures[0]
             outcome=(failure_result(first.get('classification','HARNESS_FAIL')) if first else
-                     'PASS' if full and all(r['TEST_RESULT']=='PASS' for r in results) else 'INCOMPLETE')
+                     'PASS' if complete and all(r['TEST_RESULT']=='PASS' and r['CLEANUP_RESULT']=='PASS'
+                                            for r in results) else 'INCOMPLETE')
             report=dict(schema_version=1,suite_id=self.suite['suite_id'],identity=self.suite['identity'],
                         scope='FUNCTIONAL_NON_SATURATION',FAILURE_COUNTS=counts,first_failure=first,
                         runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                         TEST_RESULT=outcome,CLEANUP_RESULT='FAIL' if not retirement['host_supervisors_gone'] or any(r['CLEANUP_RESULT']=='FAIL' for r in results) else 'PASS',
                         retirement=retirement,
                         RESULT_NOTIFICATION='NOT_ATTEMPTED',status='REVIEW_PENDING',runs=results)
+            if self.suite['schema_version']==2:
+                report.update(campaign_id=self.suite['campaign_id'],required_cases=self.suite['required_cases'])
+            if self.normal_only:
+                report.update(scope='NORMAL_ONLY',selected_cases=['all_ready'],full_campaign_complete=False,
+                    selected_repetitions=self.normal_repetitions,continue_packet_loss=self.continue_packet_loss,
+                    selected_repetitions_complete=complete,
+                    normal_three_complete=complete and self.normal_repetitions==[1,2,3] and outcome=='PASS',
+                    not_run_repetitions=[n for n in (1,2,3) if n not in self.normal_repetitions],
+                    not_run_cases={name:'NOT_RUN' for name in (P3_CASES if self.suite['suite_id']==P3_NORMAL_NT_SUITE
+                        else [c['name'] for c in self.suite['cases']]) if name!='all_ready'})
             # Reports are immutable per invocation; original case evidence remains.
             index=1
             while (self.output/('summary-{}.json'.format(index))).exists():index+=1
@@ -785,9 +1291,13 @@ def main():
     parser.add_argument('--suite',required=True)
     parser.add_argument('--output',required=True)
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--normal-only',action='store_true',help='schema2: run only the three all_ready repetitions')
+    parser.add_argument('--normal-repetitions',nargs='+',type=int,choices=(1,2,3),help='selected normal repetition numbers, in increasing order')
+    parser.add_argument('--continue-packet-loss',action='store_true',help='normal NT only: continue after fully verified packet loss and clean cleanup; retain FAIL')
     args=parser.parse_args()
     try:
-        result=AcceptanceRunner(args.suite,args.output,resume=args.resume).run()
+        result=AcceptanceRunner(args.suite,args.output,resume=args.resume,normal_only=args.normal_only,
+            normal_repetitions=args.normal_repetitions,continue_packet_loss=args.continue_packet_loss).run()
         print(json.dumps(result,sort_keys=True,allow_nan=False))
         return 0 if result['TEST_RESULT']=='PASS' else 2
     except Exception as error:
