@@ -122,6 +122,10 @@ class FakePlatform:
     def check_host(self, profile, inventory):
         pass
 
+    def check_memory(self, profile, host_reserved_bytes, budget):
+        if getattr(self,'low_memory',False):raise ValueError('live available memory below host reservation')
+        return dict(host_reserved_bytes=host_reserved_bytes)
+
     def ensure_absent(self, footprint):
         if self.foreign:
             raise ValueError('FOREIGN_IPC')
@@ -143,11 +147,51 @@ class FakePlatform:
     def result(self, role, report, directory, ids):
         return copy.deepcopy(self.results.get(role))
 
+    def lifecycle_record(self, role, stage, report, directory, ids):
+        return copy.deepcopy(getattr(self,'ready_records',{}).get(role))
+
     def descendants_gone(self, reports, binaries):
         return self.proven_leaf
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_nt_requires_explicit_direct_storage_before_any_launch(self):
+        config=copy.deepcopy(self.config)
+        config['runtime']['unpack_copy_mode']='non-temporal'
+        with self.assertRaisesRegex(ValueError,'direct-compute-ring'):
+            PipelineRuntime(config,self.supervisor,platform=self.platform)
+        self.assertEqual(self.supervisor.launches,[])
+
+    def test_unknown_unpack_selectors_are_rejected_before_any_launch(self):
+        for field,value in (('unpack_copy_mode','non-temporal;echo bad'),
+                            ('unpack_payload_storage','direct'),('unpack_copy_mode',True)):
+            config=copy.deepcopy(self.config);config['runtime'][field]=value
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):
+                PipelineRuntime(config,self.supervisor,platform=self.platform)
+        self.assertEqual(self.supervisor.launches,[])
+
+    def test_host_accepts_only_boolean_processed_output_opt_in(self):
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+        from scripts.multiserver_host import validate_runtime,HostError
+        for kind in ('pipeline','pipeline-fixture'):
+            config=copy.deepcopy(self.config);config['runtime']['kind']=kind
+            if kind=='pipeline-fixture':config['runtime']['fault']=[]
+            for value in (True,False):
+                config['runtime']['processed_output_proof']=value
+                validate_runtime(config,kind=='pipeline-fixture')
+            for value in (1,None,'true'):
+                config['runtime']['processed_output_proof']=value
+                with self.assertRaises(HostError):validate_runtime(config,kind=='pipeline-fixture')
+
+    def test_processed_output_proof_is_opt_in_and_bound_to_generation(self):
+        self.runtime.options['processed_output_proof']=True
+        result=self.runtime.prepare(self.owner,str(self.bundle_path))
+        self.assertEqual(result['state'],'READY',result)
+        gpu=next(row[2] for row in self.supervisor.launches if row[1]=='gpu')
+        self.assertIn('--first-output-file',gpu)
+        self.assertEqual(gpu[gpu.index('--first-output-file')+1],str(Path(self.resources['run_dir'])/'gpu.first-output'))
+        self.assertEqual(gpu[gpu.index('--lifecycle-generation')+1],self.owner['generation'])
+
     def setUp(self):
         self.assertIsNotNone(PipelineRuntime, 'C1 PipelineRuntime is not implemented')
         self.temp = tempfile.TemporaryDirectory(prefix='ms07c-')
@@ -163,6 +207,9 @@ class RuntimeTest(unittest.TestCase):
         for profile in deployments['profiles'].values():
             profile['rings'] = dict(raw_key='0x1100', compute_key='0x1200', output_key='0x1300')
             profile['cpu']['unpack'] = [1, 6]  # coordinator and writer; workers are separate
+            if hasattr(self,'reorder_horizon'):
+                profile['execution'].update(unpack_window_blocks=27,unpack_reorder_horizon_groups=self.reorder_horizon)
+            if getattr(self,'direct',False):profile['ring_counts'].update(compute=48,output=48)
         inputs[1].write_text(json.dumps(deployments))
         self.bundle_path = self.root / 'bundle'
         self.bundle = build_bundle(inputs[0], inputs[1], self.bundle_path, inventory_path=inputs[2])
@@ -177,6 +224,11 @@ class RuntimeTest(unittest.TestCase):
                              [base+h+i*0x10000 for i in range(10, 18)]}),
             flow={k:instance['deployment']['flow'][k] for k in ('physical_port','match')},
             run_dir=str(self.root / 'runs/node-a-gpu0'))
+        if getattr(self,'direct',False):
+            self.resources['ipc_keys']=sorted({i['key'] for role in ('raw','compute','output')
+                for i in ring_footprint(dict(key=instance['deployment']['rings'][role+'_key'],
+                    blocks=8 if role=='raw' else 48,block_bytes=1,header_bytes=4096),
+                    dict(max_readers=8,header_buffers=8,exclusive_create=True))})
         # The independent fixture inventory uses socket_id=cpu//8, core_id=cpu%8.
         inventory = json.loads(inputs[2].read_text())['hosts'][0]
         for cpu in self.resources['cpus']:
@@ -192,6 +244,8 @@ class RuntimeTest(unittest.TestCase):
             ipc=dict(max_readers=8, header_buffers=8, exclusive_create=True)), instances=[
                 dict({k: self.owner[k] for k in self.owner if k != 'generation'},
                      bundle_path=str(self.bundle_path), resources=self.resources)])
+        if getattr(self,'direct',False):
+            self.config['runtime'].update(unpack_payload_storage='direct-compute-ring',unpack_copy_mode='non-temporal')
         self.journal = HostJournal(self.root / 'journal.sqlite')
         self.addCleanup(self.journal.close)
         self.journal.claim(self.owner, self.resources)
@@ -223,6 +277,11 @@ class RuntimeTest(unittest.TestCase):
         rings = dict(raw=dict(key=observation['rings']['raw_key'], block_bytes=record_bytes*128, blocks=8, header_bytes=4096),
                      compute=dict(key=observation['rings']['compute_key'], block_bytes=channels*131072, blocks=8, header_bytes=4096),
                      output=dict(key=observation['rings']['output_key'], block_bytes=channels*1024, blocks=8, header_bytes=4096))
+        if getattr(self,'direct',False):
+            rings['compute']['blocks']=rings['output']['blocks']=48
+            report['gpu_pipeline_budget']=dict(execution_mode='STAGED_PIPELINE',inflight_blocks=2,
+                device_memory=dict(planned_device_bytes=1048576,recommended_free_device_bytes=1310720),
+                pinned_host_memory=dict(planned_pinned_host_bytes=8192))
         for name, value in (('resolved_observation.json', ids), ('ring_plan.json', dict(ids, rings=rings)),
                             ('validation_report.json', report)):
             (output/name).write_text(json.dumps(value))
@@ -266,6 +325,9 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(report['outcome'], 'APPLIED')
         roles = [item[1] for item in self.supervisor.launches]
         self.assertEqual(roles, ['ring-raw', 'ring-compute', 'ring-output', 'sink', 'gpu', 'unpack', 'receiver'])
+        gpu=next(item[2] for item in self.supervisor.launches if item[1]=='gpu')
+        self.assertNotIn('--first-output-file',gpu)
+        self.assertNotIn('--lifecycle-generation',gpu)
         receiver = self.supervisor.launches[-1]
         self.assertEqual(receiver[0], self.owner)
         self.assertEqual(receiver[2][-6:], ['--recv-wr-num', '64', '--poll-batch', '32', '--poll-cpu', '0'])
@@ -276,9 +338,23 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(self.platform.owned), 3)
         self.assertFalse(any(report['evidence'].values()))
         unpack=next(i for i in self.supervisor.launches if i[1]=='unpack')
+        self.assertNotIn('--reorder-horizon-groups',unpack[2])
         self.assertEqual(unpack[2][-2:],['--thread-cpus','1,3,4,6'])
         raw=self.supervisor.launches[0][2]
         self.assertEqual(raw[1:],['-k','1100','-b','528384','-n','8','-a','4096','-r','1','-c','0'])
+
+    def test_explicit_unpack_horizon_survives_bundle_and_reaches_only_unpack(self):
+        case=RuntimeTest();case.reorder_horizon=416;case.setUp();self.addCleanup(case.doCleanups)
+        result=case.prepare();self.assertEqual(result['state'],'READY',result)
+        unpack=next(row[2] for row in case.supervisor.launches if row[1]=='unpack')
+        self.assertIn('--reorder-horizon-groups',unpack)
+        self.assertEqual(unpack.count('--reorder-horizon-groups'),1)
+        self.assertEqual(unpack[unpack.index('--reorder-horizon-groups')+1],'416')
+        instance=case.bundle['instances'][0]
+        observation=json.loads((case.bundle_path/instance['path']/'observation.json').read_text())
+        self.assertEqual(observation['blocks']['window_blocks'],27)
+        self.assertEqual(instance['deployment']['execution']['unpack_reorder_horizon_groups'],416)
+        self.assertTrue(all('--reorder-horizon-groups' not in row[2] for row in case.supervisor.launches if row[1]!='unpack'))
 
     def test_compiler_failure_allocates_nothing(self):
         with patch('scripts.multiserver.pipeline_runtime.PipelineRuntime._run_compiler',
@@ -570,10 +646,27 @@ class RuntimeTest(unittest.TestCase):
         time.sleep(.06)
         first=self.runtime.observe(self.owner)
         self.assertEqual(first['state'],'COMPLETED')
+        self.assertEqual(first['cleanup'],'UNKNOWN')
+        self.assertIsNone(first.get('cleanup_evidence'))
         self.platform.resource_unknown=False
         last=self.runtime.stop(self.owner,'force',.01)
         self.assertEqual(last['state'],'COMPLETED')
         self.assertEqual(first['evidence'],last['evidence'])
+
+    def test_partial_ring_cleanup_keeps_claim_unknown_after_complete_data(self):
+        self.prepare();self.finish_results()
+        original=self.platform.remove_ring
+        def partial(token):
+            return False if self.platform.removed else original(token)
+        with patch.object(self.platform,'remove_ring',side_effect=partial):
+            self.start();self.clock=datetime.datetime(2026,9,12,0,0,2,tzinfo=datetime.timezone.utc)
+            time.sleep(.06)
+            result=self.runtime.observe(self.owner)
+        self.assertEqual(result['state'],'COMPLETED')
+        self.assertEqual(len(self.platform.removed),1)
+        self.assertEqual(result['cleanup'],'UNKNOWN')
+        self.assertIsNone(result.get('cleanup_evidence'))
+        self.assertFalse(self.journal.load(self.owner)['released'])
 
     def test_b3_missed_start_returns_legal_failed_snapshot(self):
         journal=HostJournal(self.root/'b3.sqlite');self.addCleanup(journal.close)
@@ -741,6 +834,169 @@ class RuntimeTest(unittest.TestCase):
             time.sleep(.002)
         self.assertTrue(any(g=='two' and r=='receiver' for g,r,_ in self.supervisor.signals),
                         'healthy peer deadline waited for another instance drain')
+
+
+class DirectRuntimeTest(unittest.TestCase):
+    def setUp(self):
+        self.case=RuntimeTest();self.case.direct=True;self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.copy=dict(requested_mode='non-temporal',effective_mode='non-temporal',
+                       nt_bytes=0,cached_bytes=0,store_fence_count=0)
+        self.case.platform.ready_records={'unpack':dict(payload_storage='direct-compute-ring',
+            payload_copy=self.copy,storage=dict(payload_storage='direct-compute-ring',private_payload_bytes=0))}
+
+    def test_direct_nt_launches_explicit_selectors_and_48_block_rings(self):
+        c=self.case;result=c.prepare();self.assertEqual(result['state'],'READY',result)
+        argv=next(row[2] for row in c.supervisor.launches if row[1]=='unpack')
+        self.assertIn('--payload-storage',argv)
+        self.assertEqual(argv[argv.index('--payload-storage')+1],'direct-compute-ring')
+        self.assertEqual(argv[argv.index('--copy-mode')+1],'non-temporal')
+        self.assertEqual([r['ring']['blocks'] for r in c.platform.owned],[8,48,48])
+        self.assertEqual(c.runtime._session(c.owner)['memory_budget']['registered_ring_bytes'],25165824)
+
+    def test_missing_ready_mode_rolls_back_without_receiver(self):
+        self.case.platform.ready_records={}
+        result=self.case.prepare()
+        self.assertEqual(result['state'],'FAILED',result)
+        self.assertFalse(any(row[1]=='receiver' for row in self.case.supervisor.launches))
+
+    def test_nt_rejects_insufficient_declared_budget_before_ring_creation(self):
+        c=self.case
+        original=c.runtime._binding
+        def binding(*args):
+            values=list(original(*args));values[1]['reservation']['host_ram_bytes']=1;return values
+        with patch.object(c.runtime,'_binding',side_effect=binding):result=c.prepare()
+        self.assertEqual(result['state'],'FAILED',result)
+        self.assertFalse(c.platform.owned)
+        self.assertIn('budget',result['error'])
+
+    def test_live_memory_loss_refuses_prepare_without_creating_rings(self):
+        self.case.platform.low_memory=True
+        result=self.case.prepare()
+        self.assertEqual(result['state'],'FAILED',result)
+        self.assertFalse(self.case.platform.owned)
+
+    def test_direct_storage_refuses_legacy_eight_block_geometry_before_allocation(self):
+        c=RuntimeTest();c.setUp();self.addCleanup(c.doCleanups)
+        c.runtime.close();c.config['runtime'].update(unpack_payload_storage='direct-compute-ring',unpack_copy_mode='non-temporal')
+        runtime=PipelineRuntime(c.config,c.supervisor,journal=c.journal,platform=c.platform,utc_now=lambda:c.clock)
+        self.addCleanup(runtime.close)
+        result=runtime.prepare(c.owner,str(c.bundle_path))
+        self.assertEqual(result['state'],'FAILED',result)
+        self.assertIn('48 blocks',result['error'])
+        self.assertFalse(c.platform.owned)
+
+    def test_direct_partial_tail_closes_all_runtime_completion_facts(self):
+        c=RuntimeTest();c.direct=True;c.duration='1.049088';c.setUp();self.addCleanup(c.doCleanups)
+        c.platform.ready_records=copy.deepcopy(self.case.platform.ready_records)
+        self.assertEqual(c.prepare()['state'],'READY')
+        c.finish_results(station_counts=[2049]*4,output_bytes=262272)
+        unpack=c.platform.results['unpack']
+        unpack.update(expected_groups=2049,station_highest_ordinals=[2048]*4,emitted_bytes=33570816,
+            payload_storage='direct-compute-ring',payload_copy=dict(self.copy,nt_bytes=33570816,store_fence_count=129),
+            storage=dict(payload_storage='direct-compute-ring',private_payload_bytes=0,payload_copy_bytes=33570816,
+                accepted_packets=8196,direct_ownership_uncertain=False,fail_stop_owner_cleanup_required=False,
+                direct_active_reservations=0,direct_adapter_active_reservations=0,
+                direct_reserved_blocks=65,direct_published_blocks=65,emitted_blocks=65))
+        c.platform.results['gpu'].update(input_bytes=33570816,published_blocks=65)
+        metrics=dict(c.platform.results['gpu'],input_ring_cuda_registered=True,registered_ring_blocks=48,
+            registered_ring_bytes=25165824,input_ring_registration_ns=100,execution_mode='STAGED_PIPELINE',
+            inflight_blocks=2,blocks=65,submitted_blocks=65,completed_blocks=65,input_staging_bytes=0,output_staging_bytes=262272)
+        session=c.runtime._session(c.owner);(session['directory']/'gpu.metrics').write_text(json.dumps(metrics))
+        self.assertEqual(c.runtime._completion(session),dict(target_data_complete=True,output_published=True,eod_complete=True))
+
+    def test_copy_and_reservation_proof_covers_4096_3072_and_partial_tail(self):
+        from scripts.multiserver.pipeline_runtime import validate_unpack_evidence
+        for payload,total,tail in ((4096,16777728000,512000),(3072,12583296000,384000)):
+            record=dict(payload_storage='direct-compute-ring',payload_copy=dict(self.copy,
+                nt_bytes=total,store_fence_count=2049),storage=dict(payload_storage='direct-compute-ring',
+                private_payload_bytes=0,payload_copy_bytes=total,accepted_packets=4096125,
+                direct_ownership_uncertain=False,fail_stop_owner_cleanup_required=False,
+                direct_active_reservations=0,direct_adapter_active_reservations=0,
+                direct_reserved_blocks=1025,direct_published_blocks=1025,emitted_blocks=1025,
+                emitted_bytes=total,tail_bytes=tail))
+            validate_unpack_evidence(record,'direct-compute-ring','non-temporal',payload_bytes=payload)
+            mutations=[('mode','memcpy'),('fence',0),('bytes',total-64),('cached',64),
+                       ('ownership',True),('reservation',1),('accepted',4096124),('missing',None)]
+            for key,value in mutations:
+                bad=copy.deepcopy(record)
+                if key=='mode':bad['payload_copy']['effective_mode']=value
+                elif key=='fence':bad['payload_copy']['store_fence_count']=value
+                elif key=='bytes':bad['payload_copy']['nt_bytes']=value
+                elif key=='cached':bad['payload_copy'].update(nt_bytes=total-64,cached_bytes=value)
+                elif key=='ownership':bad['storage']['direct_ownership_uncertain']=value
+                elif key=='reservation':bad['storage']['direct_active_reservations']=value
+                elif key=='accepted':bad['storage']['accepted_packets']=value
+                else:del bad['payload_copy']
+                with self.subTest(payload=payload,key=key),self.assertRaises(ValueError):
+                    validate_unpack_evidence(bad,'direct-compute-ring','non-temporal',payload_bytes=payload)
+
+    def test_ready_disallows_old_mode_and_nonzero_copy_counts(self):
+        from scripts.multiserver.pipeline_runtime import validate_unpack_evidence
+        original=self.case.platform.ready_records['unpack']
+        for key in ('missing','storage','mode','count'):
+            bad=copy.deepcopy(original)
+            if key=='missing':del bad['payload_copy']
+            elif key=='storage':bad['payload_storage']='window-copy'
+            elif key=='mode':bad['payload_copy']['effective_mode']='memcpy'
+            else:bad['payload_copy']['nt_bytes']=64
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                validate_unpack_evidence(bad,'direct-compute-ring','non-temporal',ready=True)
+
+    def test_direct_block_counters_require_nonboolean_nonnegative_integers(self):
+        from scripts.multiserver.pipeline_runtime import validate_unpack_evidence
+        record=dict(payload_storage='direct-compute-ring',payload_copy=self.copy,
+            storage=dict(payload_storage='direct-compute-ring',private_payload_bytes=0,payload_copy_bytes=0,
+                accepted_packets=0,direct_ownership_uncertain=False,fail_stop_owner_cleanup_required=False,
+                direct_active_reservations=0,direct_adapter_active_reservations=0,
+                direct_reserved_blocks=0,direct_published_blocks=0,emitted_blocks=0))
+        fields=('direct_reserved_blocks','direct_published_blocks','emitted_blocks',
+                'direct_active_reservations','direct_adapter_active_reservations')
+        for field in fields:
+            for value in (None,False,-1,'0',0.0):
+                bad=copy.deepcopy(record)
+                if value is None:del bad['storage'][field]
+                else:bad['storage'][field]=value
+                with self.subTest(field=field,value=value),self.assertRaises(ValueError):
+                    validate_unpack_evidence(bad,'direct-compute-ring','non-temporal',payload_bytes=4096)
+        for value in (None,False,-1):
+            bad=copy.deepcopy(record)
+            for field in fields[:3]:
+                if value is None:del bad['storage'][field]
+                else:bad['storage'][field]=value
+            with self.subTest(all_block_counters=value),self.assertRaises(ValueError):
+                validate_unpack_evidence(bad,'direct-compute-ring','non-temporal',payload_bytes=4096)
+
+    def test_missing_final_mode_cannot_establish_any_completion_fact(self):
+        c=self.case;c.prepare();c.finish_results()
+        self.assertFalse(any(c.runtime._completion(c.runtime._session(c.owner)).values()))
+
+    def test_gpu_registration_proof_requires_real_48_block_metrics(self):
+        from scripts.multiserver.pipeline_runtime import validate_gpu_registration
+        ring=dict(blocks=48,block_bytes=16384000)
+        result=dict(input_bytes=16777728000,output_bytes=4194432,published_blocks=1025)
+        metrics=dict(result,input_ring_cuda_registered=True,registered_ring_blocks=48,
+            registered_ring_bytes=786432000,input_ring_registration_ns=100)
+        validate_gpu_registration(metrics,ring,result)
+        for key,value in (('input_ring_cuda_registered',False),('registered_ring_blocks',8),
+                          ('registered_ring_bytes',16384000),('input_ring_registration_ns',0),
+                          ('input_bytes',16777216000),('published_blocks',1024)):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                validate_gpu_registration(dict(metrics,**{key:value}),ring,result)
+
+    def test_gpu_actual_staged_slots_and_submission_closure_cannot_be_assumed(self):
+        from scripts.multiserver.pipeline_runtime import validate_gpu_registration
+        ring=dict(blocks=48,block_bytes=16384000)
+        result=dict(input_bytes=16777728000,output_bytes=4194432,published_blocks=1025)
+        metrics=dict(result,input_ring_cuda_registered=True,registered_ring_blocks=48,
+            registered_ring_bytes=786432000,input_ring_registration_ns=100,execution_mode='STAGED_PIPELINE',
+            inflight_blocks=2,blocks=1025,submitted_blocks=1025,completed_blocks=1025,
+            input_staging_bytes=0,output_staging_bytes=4194432)
+        execution=dict(cuda_mode='STAGED_PIPELINE',cuda_slots=2)
+        for key,value in (('execution_mode','DIRECT'),('inflight_blocks',1),('completed_blocks',1024),
+                          ('input_staging_bytes',16777728000)):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                validate_gpu_registration(dict(metrics,**{key:value}),ring,result,execution=execution)
 
 
 class CompilerDeadlineTest(unittest.TestCase):

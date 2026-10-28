@@ -61,6 +61,101 @@ ROLES = ('sink', 'gpu', 'unpack', 'receiver')
 COMPILER_OUTPUT_LIMIT = 1024 * 1024  # Per stream; full private B2 logs are retained.
 
 
+def unpack_modes(options):
+    storage=options.get('unpack_payload_storage','window-copy')
+    mode=options.get('unpack_copy_mode','memcpy')
+    if type(storage) is not str or storage not in ('window-copy','direct-compute-ring'):
+        raise ValueError('invalid unpack_payload_storage')
+    if type(mode) is not str or mode not in ('memcpy','non-temporal'):
+        raise ValueError('invalid unpack_copy_mode')
+    if mode=='non-temporal' and storage!='direct-compute-ring':
+        raise ValueError('non-temporal requires direct-compute-ring')
+    return storage,mode
+
+
+def validate_unpack_evidence(value, storage, mode, *, ready=False, payload_bytes=None):
+    if type(value) is not dict or value.get('payload_storage')!=storage:
+        raise ValueError('unpack payload_storage evidence mismatch')
+    counters=value.get('payload_copy');state=value.get('storage')
+    if (type(counters) is not dict or counters.get('requested_mode')!=mode or
+            counters.get('effective_mode')!=mode or type(state) is not dict or
+            state.get('payload_storage')!=storage):
+        raise ValueError('unpack payload_copy mode evidence missing/mismatch')
+    names=('nt_bytes','cached_bytes','store_fence_count')
+    if any(type(counters.get(k)) is not int or not 0<=counters[k]<2**64 for k in names):
+        raise ValueError('unpack payload_copy unsigned counters required')
+    nt,cached,fences=(counters[k] for k in names)
+    total=0 if ready else state.get('payload_copy_bytes')
+    if (type(total) is not int or not 0<=total<2**64 or nt+cached!=total or nt%64 or
+            (nt==0)!=(fences==0) or fences>nt//64 or (mode=='memcpy' and nt)):
+        raise ValueError('unpack payload_copy byte/fence closure mismatch')
+    if storage=='direct-compute-ring':
+        if type(state.get('private_payload_bytes')) is not int or state['private_payload_bytes']!=0:
+            raise ValueError('direct unpack private payload allocation mismatch')
+        if not ready:
+            accepted=state.get('accepted_packets')
+            if (type(payload_bytes) is not int or payload_bytes<=0 or type(accepted) is not int or
+                    accepted<0 or total!=accepted*payload_bytes):
+                raise ValueError('unpack accepted payload byte mismatch')
+            if mode=='non-temporal' and payload_bytes in (3072,4096) and total and (cached or not fences):
+                raise ValueError('aligned unpack payload must use NT stores')
+            fields=('direct_reserved_blocks','direct_published_blocks','emitted_blocks',
+                    'direct_active_reservations','direct_adapter_active_reservations')
+            if any(type(state.get(k)) is not int or state[k]<0 for k in fields):
+                raise ValueError('direct unpack nonnegative integer block counters required')
+            if (state.get('direct_ownership_uncertain') is not False or
+                    state.get('fail_stop_owner_cleanup_required') is not False or
+                    state.get('direct_active_reservations')!=0 or
+                    state.get('direct_adapter_active_reservations')!=0 or
+                    state.get('direct_reserved_blocks')!=state.get('direct_published_blocks') or
+                    state.get('direct_published_blocks')!=state.get('emitted_blocks')):
+                raise ValueError('direct unpack reservation closure mismatch')
+
+
+def direct_memory_budget(report, rings, profile, ipc):
+    if any(rings[role]['blocks']!=48 for role in ('compute','output')):
+        raise ValueError('direct-compute-ring requires compute/output 48 blocks')
+    budget=report.get('gpu_pipeline_budget',{})
+    device=budget.get('device_memory',{});pinned=budget.get('pinned_host_memory',{})
+    values=[device.get('planned_device_bytes'),device.get('recommended_free_device_bytes'),
+            pinned.get('planned_pinned_host_bytes')]
+    if any(type(n) is not int or n<0 for n in values) or values[0]<=0 or values[1]<values[0]:
+        raise ValueError('direct GPU memory budget missing/invalid')
+    if (budget.get('execution_mode')!=profile['execution']['cuda_mode'] or
+            budget.get('inflight_blocks')!=profile['execution']['cuda_slots']):
+        raise ValueError('direct GPU execution budget mismatch')
+    physical=sum(i['size'] for ring in rings.values() for i in ring_footprint(ring,ipc) if i['kind']=='shm')
+    # Registration pins these SAME compute pages; it is not another RAM copy.
+    registered=rings['compute']['blocks']*rings['compute']['block_bytes']
+    if physical+values[2]>profile['reservation']['host_ram_bytes'] or values[1]>profile['reservation']['gpu_vram_bytes']:
+        raise ValueError('direct ring/pinned/device memory exceeds declared budget')
+    return dict(host_ring_bytes=physical,pinned_output_bytes=values[2],
+                registered_ring_bytes=registered,planned_device_bytes=values[0],
+                recommended_free_device_bytes=values[1],
+                host_runtime_headroom_bytes=profile['reservation']['host_ram_bytes']-physical-values[2])
+
+
+def validate_gpu_registration(metrics, ring, result, *, execution=None):
+    if (type(metrics) is not dict or metrics.get('input_ring_cuda_registered') is not True or
+            type(metrics.get('registered_ring_blocks')) is not int or metrics['registered_ring_blocks']!=48 or
+            type(metrics.get('registered_ring_bytes')) is not int or
+            metrics['registered_ring_bytes']!=ring['blocks']*ring['block_bytes'] or
+            type(metrics.get('input_ring_registration_ns')) is not int or metrics['input_ring_registration_ns']<=0 or
+            any(metrics.get(k)!=result.get(k) for k in ('input_bytes','output_bytes','published_blocks'))):
+        raise ValueError('GPU compute48 registration/byte evidence missing/mismatch')
+    if execution is not None:
+        if (metrics.get('execution_mode')!=execution['cuda_mode'] or
+                metrics.get('inflight_blocks')!=execution['cuda_slots']):
+            raise ValueError('GPU actual execution mode/slots evidence mismatch')
+        if execution['cuda_mode']=='STAGED_PIPELINE':
+            blocks=result['published_blocks']
+            if (any(type(metrics.get(k)) is not int or metrics[k]!=blocks
+                    for k in ('blocks','submitted_blocks','completed_blocks')) or
+                    metrics.get('input_staging_bytes')!=0 or
+                    metrics.get('output_staging_bytes')!=result['output_bytes']):
+                raise ValueError('GPU staged submission/publication/transfer closure mismatch')
+
+
 def _positive(value, name, maximum=60):
     if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= maximum:
         raise ValueError('invalid ' + name)
@@ -170,6 +265,23 @@ class LinuxPlatform:
         gpus = dict(line.strip().split(', ', 1) for line in result.stdout.splitlines())
         if gpus.get(str(profile['gpu_id'])) != profile['gpu_uuid']:
             raise ValueError('live GPU ordinal/UUID mismatch')
+
+    def check_memory(self, profile, host_reserved_bytes, budget):
+        memory=dict(line.split(':',1) for line in Path('/proc/meminfo').read_text().splitlines())
+        available=int(memory['MemAvailable'].split()[0])*1024
+        if available<host_reserved_bytes:raise ValueError('live available memory below host reservation')
+        binary=self.binaries['gpu_probe']
+        if _sha_file(_safe_path(binary['path']))!=binary['sha256']:raise ValueError('GPU probe binary changed')
+        query=subprocess.run([binary['path'],'--query-gpu=index,uuid,memory.free','--format=csv,noheader'],
+            env={},stdout=subprocess.PIPE,stderr=subprocess.PIPE,universal_newlines=True,timeout=5,check=False)
+        rows=[line.split(',') for line in query.stdout.splitlines()]
+        selected=[row for row in rows if len(row)==3 and row[0].strip()==str(profile['gpu_id'])]
+        if query.returncode or len(selected)!=1 or selected[0][1].strip()!=profile['gpu_uuid']:
+            raise ValueError('live GPU memory/UUID evidence unavailable')
+        free=int(selected[0][2].split()[0])*1024**2
+        if free<max(profile['reservation']['gpu_vram_bytes'],budget['recommended_free_device_bytes']):
+            raise ValueError('live GPU free memory below reservation/budget')
+        return dict(host_available_bytes=available,host_reserved_bytes=host_reserved_bytes,gpu_free_bytes=free)
 
     @staticmethod
     def _objects():
@@ -289,7 +401,10 @@ class LinuxPlatform:
         return value.get('input_key') == int(ring['key'],16)
 
     def result(self, role, report, directory, ids):
-        return self._record(directory / (role+'.result'), report, ids)
+        return self.lifecycle_record(role,'result',report,directory,ids)
+
+    def lifecycle_record(self, role, stage, report, directory, ids):
+        return self._record(directory / (role+'.'+stage), report, ids)
 
     @staticmethod
     def descendants_gone(reports, binaries):
@@ -306,6 +421,9 @@ class PipelineRuntime:
         self.options = self.config['runtime']
         if self.options['kind'] != 'pipeline':
             raise ValueError('runtime kind must be pipeline')
+        self.payload_storage,self.copy_mode=unpack_modes(self.options)
+        if type(self.options.get('processed_output_proof',False)) is not bool:
+            raise ValueError('processed_output_proof must be boolean')
         for name in ('ready_timeout_seconds','drain_timeout_seconds','poll_interval_seconds'):
             _positive(self.options[name], name)
         self.binaries = self.options['binaries']
@@ -519,6 +637,14 @@ class PipelineRuntime:
                 self.platform.ensure_absent(footprint)
                 session['allocation_uncertain']=False
                 session['ring_plan']=rings
+                if self.payload_storage=='direct-compute-ring':
+                    session['memory_budget']=direct_memory_budget(resolution['report'],rings,profile,self.options['ipc'])
+                    (directory/'memory-budget.json').write_bytes(_canonical(session['memory_budget']))
+                    bundle=_read_json(Path(bundle_path)/'bundle.json')
+                    host_reserved=sum(i['deployment']['reservation']['host_ram_bytes'] for i in bundle['instances']
+                        if i['server_id']==owner['server_id'])
+                    live=self.platform.check_memory(profile,host_reserved,session['memory_budget'])
+                    (directory/'live-memory.json').write_bytes(_canonical(live))
                 for role in ('raw','compute','output'):
                     ring=rings[role]
                     with (directory/('ring-'+role+'.intent')).open('xb') as stream:
@@ -543,6 +669,9 @@ class PipelineRuntime:
                     elif role=='gpu':
                         argv=[self._binary('gpu'),plan,'--metrics-json',str(directory/'gpu.metrics'),
                               '--ready-file',str(directory/'gpu.ready'),'--result-json',str(directory/'gpu.result')]
+                        if self.options.get('processed_output_proof',False):
+                            argv+=['--first-output-file',str(directory/'gpu.first-output'),
+                                   '--lifecycle-generation',owner['generation']]
                     else:
                         argv=[self._binary(role),'--plan',plan,'--ready-file',str(directory/(role+'.ready')),
                               '--result-json',str(directory/(role+'.result'))]
@@ -552,6 +681,10 @@ class PipelineRuntime:
                             if len(profile['cpu']['unpack'])!=2 or len(profile['cpu']['workers'])!=profile['execution']['worker_count']:
                                 raise ValueError('unpack needs an explicit coordinator/workers/writer CPU list')
                             argv+=['--thread-cpus',','.join(str(c) for c in cpus)]
+                            if 'unpack_reorder_horizon_groups' in profile['execution']:
+                                argv+=['--reorder-horizon-groups',str(profile['execution']['unpack_reorder_horizon_groups'])]
+                            if 'unpack_payload_storage' in self.options or 'unpack_copy_mode' in self.options:
+                                argv+=['--payload-storage',self.payload_storage,'--copy-mode',self.copy_mode]
                         else:
                             argv+=['--recv-wr-num',str(profile['execution']['receiver_wr_num']),
                                    '--poll-batch',str(profile['execution']['receiver_poll_batch']),
@@ -562,6 +695,9 @@ class PipelineRuntime:
                         report=self.supervisor.inspect(report['identity']);session['processes'][role]=report
                         ring=session['rings'][2] if role=='sink' else rings['raw' if role in ('unpack','receiver') else 'compute']
                         if report['state']=='RUNNING' and self.platform.ready(role,report,directory,self._ids(session,role),ring):
+                            if role=='unpack' and self.payload_storage=='direct-compute-ring':
+                                validate_unpack_evidence(self.platform.lifecycle_record(role,'ready',report,
+                                    directory,self._ids(session,role)),self.payload_storage,self.copy_mode,ready=True)
                             break
                         if report['state']!='RUNNING' or time.monotonic()>=limit:
                             raise ValueError('READY_TIMEOUT:'+role)
@@ -733,6 +869,15 @@ class PipelineRuntime:
         if any(not records.get(role) for role in ('receiver','unpack','gpu')):
             return dict.fromkeys(FACTS,False)
         receiver,unpack,gpu=(records[r] for r in ('receiver','unpack','gpu'))
+        if self.payload_storage=='direct-compute-ring':
+            try:
+                payload=session['derived']['raw_record_bytes']-32
+                validate_unpack_evidence(unpack,self.payload_storage,self.copy_mode,payload_bytes=payload)
+                validate_gpu_registration(_read_json(session['directory']/'gpu.metrics'),session['ring_plan']['compute'],gpu,
+                    execution=session['profile']['execution'])
+            except (ValueError,KeyError,OSError,TypeError) as error:
+                self._update(session,error=str(error))
+                return dict.fromkeys(FACTS,False)
         observation=session['global_doc']['observation']
         groups=session['derived']['expected_groups']
         samples=groups*session['global_doc']['wire']['samples_per_packet']

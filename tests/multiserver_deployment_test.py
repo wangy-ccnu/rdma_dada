@@ -36,6 +36,43 @@ def use_second_gpu_on_node_a(deployments, source):
 
 
 class DeploymentTest(unittest.TestCase):
+    def test_optional_unpack_horizon_preserves_omission_and_explicit_geometry(self):
+        checked=self.checked()
+        self.assertNotIn('unpack_reorder_horizon_groups',checked['instances'][0]['execution'])
+        for window,horizon in ((2,1),(2,32),(27,416),(27,832)):
+            deployments=deployment_example()
+            deployments['profiles']['example-node-a-gpu0']['execution'].update(
+                unpack_window_blocks=window,unpack_reorder_horizon_groups=horizon)
+            with self.subTest(window=window,horizon=horizon):
+                self.assertEqual(self.checked(deployments)['instances'][0]['execution']['unpack_reorder_horizon_groups'],horizon)
+        deployments=deployment_example();source=global_example()
+        source['time_grid']['samples_per_block']=8192
+        deployments['profiles']['example-node-a-gpu0']['execution'].update(
+            unpack_window_blocks=27,unpack_reorder_horizon_groups=416)
+        self.checked(deployments,source=source)  # 16 groups/block: 26*16=416 is the exact cap.
+        deployments['profiles']['example-node-a-gpu0']['execution']['unpack_reorder_horizon_groups']=417
+        self.assert_invalid(deployments,inventory_example(),'UNPACK_REORDER_HORIZON_RANGE',source)
+
+    def test_unpack_horizon_rejects_wrong_types_and_excess_window_lookahead(self):
+        for value,code in ((True,'INVALID_INTEGER'),(False,'INVALID_INTEGER'),(None,'INVALID_INTEGER'),
+                           ('416','INVALID_INTEGER'),(1.0,'INVALID_INTEGER'),(0,'INTEGER_RANGE'),
+                           (-1,'INTEGER_RANGE'),(2**64,'INTEGER_RANGE'),(33,'UNPACK_REORDER_HORIZON_RANGE')):
+            deployments=deployment_example()
+            deployments['profiles']['example-node-a-gpu0']['execution']['unpack_reorder_horizon_groups']=value
+            with self.subTest(value=value):self.assert_invalid(deployments,inventory_example(),code)
+
+    def test_schema_accepts_optional_horizon_but_rejects_invalid_uint64(self):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        self._schema=json.loads((root/'config/multiserver-deployment-v1.schema.json').read_text())
+        profile=deployment_example()['profiles']['example-node-a-gpu0']
+        self.assert_profile_matches_definition(self._schema,profile)
+        profile['execution']['unpack_reorder_horizon_groups']=416
+        self.assert_profile_matches_definition(self._schema,profile)
+        for value in (True,False,None,'416',1.0,0,-1,2**64):
+            profile['execution']['unpack_reorder_horizon_groups']=value
+            with self.subTest(value=value),self.assertRaises(AssertionError):
+                self.assert_profile_matches_definition(self._schema,profile)
+
     def checked(self, deployments=None, inventory=None, source=None):
         return validate_deployment(
             validate_global(source or global_example()),

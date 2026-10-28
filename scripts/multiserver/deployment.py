@@ -32,13 +32,13 @@ def _object(value, path):
     return value
 
 
-def _exact_keys(value, required, path):
+def _exact_keys(value, required, path, optional=()):
     _object(value, path)
     required = set(required)
     missing = sorted(required - set(value))
     if missing:
         _error("MISSING_FIELD", path + "." + missing[0], "required field")
-    unknown = sorted((key for key in value if key not in required), key=lambda item: str(item))
+    unknown = sorted((key for key in value if key not in required and key not in optional), key=lambda item: str(item))
     if unknown:
         _error("UNKNOWN_FIELD", path + "." + str(unknown[0]), "unknown field")
 
@@ -335,6 +335,7 @@ def _validate_profile(profile, path):
             "unpack_queue_capacity",
         ),
         path + ".execution",
+        optional=("unpack_reorder_horizon_groups",),
     )
     worker_count = _integer(execution["worker_count"], path + ".execution.worker_count", 1)
     if worker_count != len(cpu["workers"]):
@@ -354,6 +355,10 @@ def _validate_profile(profile, path):
         _error("RECEIVER_POLL_BATCH_RANGE", path + ".execution.receiver_poll_batch", "must not exceed receiver WR depth")
     _integer(execution["unpack_window_blocks"], path + ".execution.unpack_window_blocks", 2)
     _integer(execution["unpack_queue_capacity"], path + ".execution.unpack_queue_capacity", 1)
+    if "unpack_reorder_horizon_groups" in execution:
+        horizon=_integer(execution["unpack_reorder_horizon_groups"],path+".execution.unpack_reorder_horizon_groups",1)
+        if horizon>2**64-1:
+            _error("INTEGER_RANGE",path+".execution.unpack_reorder_horizon_groups","must fit uint64")
     consumer = _object(profile["consumer"], path + ".consumer")
     _exact_keys(consumer, ("type", "destination"), path + ".consumer")
     if consumer["type"] not in ("DADA_DBNULL", "DADA_DBDISK"):
@@ -440,6 +445,10 @@ def validate_deployment(global_plan, profiles, inventory):
             global_plan["observation"]["station_ids"]
         )
         receiver_wr_num = profile["execution"]["receiver_wr_num"]
+        horizon=profile["execution"].get("unpack_reorder_horizon_groups")
+        if horizon is not None and horizon>(profile["execution"]["unpack_window_blocks"]-1)*(samples_per_block//samples_per_packet):
+            _error("UNPACK_REORDER_HORIZON_RANGE",profile_path+".execution.unpack_reorder_horizon_groups",
+                   "must not exceed (window_blocks-1)*groups_per_block")
         if receiver_wr_num > records_per_block:
             _error(
                 "RECEIVER_WR_RANGE",

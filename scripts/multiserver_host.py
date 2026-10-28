@@ -28,7 +28,7 @@ from multiserver.host_agent import (HostAgent, HostError, PrivateRoot, decode_co
                                     instance_key, validate_command, validate_deployment, validate_snapshot)
 from multiserver.ownership import HostJournal, OwnerNotFoundError
 from multiserver.processes import ProcessSupervisor, _private
-from multiserver.pipeline_runtime import PipelineRuntime
+from multiserver.pipeline_runtime import PipelineRuntime, unpack_modes
 from multiserver.transport import _encode, _LIMIT
 
 
@@ -64,6 +64,13 @@ def validate_runtime(config, development_fixture):
     runtime = config['runtime']
     pipeline_fields = {'kind', 'binaries', 'environment', 'ipc', 'ready_timeout_seconds',
                        'drain_timeout_seconds', 'poll_interval_seconds'}
+    try:unpack_modes(runtime)
+    except ValueError as error:raise HostError(str(error)) from error
+    pipeline_fields.update(k for k in ('unpack_payload_storage','unpack_copy_mode') if k in runtime)
+    if 'processed_output_proof' in runtime:
+        if type(runtime['processed_output_proof']) is not bool:
+            raise HostError('processed_output_proof must be boolean')
+        pipeline_fields.add('processed_output_proof')
     if runtime.get('kind') == 'pipeline' and set(runtime) == pipeline_fields:
         return  # PipelineRuntime validates the trusted binary/IPC contract before effects.
     if (development_fixture and runtime.get('kind') == 'pipeline-fixture'

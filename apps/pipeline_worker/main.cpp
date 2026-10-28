@@ -59,7 +59,7 @@ struct WorkerRuntime {
           input_ring_registration_ns(0U), lifecycle_input_eod(false),
           lifecycle_output_eod(false), lifecycle_close_ok(false),
           lifecycle_input_bytes(0U), lifecycle_output_bytes(0U),
-          lifecycle_published_blocks(0U)
+          lifecycle_published_blocks(0U), first_output_published(false)
 #if defined(RDMA_DADA_HAVE_CUDA)
           , stream(NULL), device_input(NULL), device_converted(NULL),
           device_scratch(NULL), device_output(NULL), event_start(NULL),
@@ -105,6 +105,9 @@ struct WorkerRuntime {
     std::uint64_t lifecycle_input_bytes;
     std::uint64_t lifecycle_output_bytes;
     std::uint64_t lifecycle_published_blocks;
+    std::string first_output_path;
+    std::string lifecycle_generation;
+    bool first_output_published;
     std::vector<std::uint8_t> host_scratch;
     std::vector<std::uint8_t> host_converted;
 #if defined(RDMA_DADA_HAVE_CUDA)
@@ -143,6 +146,29 @@ bool FitsSizeT(std::uint64_t value) {
                         std::numeric_limits<std::size_t>::max());
 }
 
+bool RecordFirstOutput(WorkerRuntime* runtime, std::uint64_t bytes) {
+    if (runtime->first_output_path.empty() || runtime->first_output_published || bytes == 0U) return true;
+    // Generation is opaque Unicode data, not a filename or JSON fragment.
+    std::string generation;
+    const char* hex = "0123456789abcdef";
+    for (unsigned char c : runtime->lifecycle_generation) {
+        if (c == '"' || c == '\\') { generation += '\\'; generation += c; }
+        else if (c < 0x20) {
+            generation += "\\u00"; generation += hex[c >> 4]; generation += hex[c & 15];
+        } else generation += c;
+    }
+    std::ostringstream proof;
+    proof << "{\"schema_version\":1,\"pid\":" << getpid()
+          << ",\"config_id\":\"" << runtime->plan.config_id
+          << "\",\"geometry_id\":\"" << runtime->plan.geometry_id
+          << "\",\"generation\":\"" << generation
+          << "\",\"input_key\":" << runtime->config.input_key
+          << ",\"output_key\":" << runtime->config.output_key
+          << ",\"output_bytes\":" << bytes << ",\"published_blocks\":1}\n";
+    return rdma_dada::control::PublishFirstOutputJson(runtime->first_output_path,
+        proof.str(), bytes, &runtime->first_output_published);
+}
+
 rdma_dada::pipeline::StageStatus AcquireOutputBlock(
     WorkerRuntime* runtime, std::uint64_t,
     std::uint8_t** data, std::uint64_t* capacity) {
@@ -178,6 +204,10 @@ rdma_dada::pipeline::StageStatus CommitOutputBlock(
             "cannot commit output DADA data block");
     }
     runtime->output_block_open = false;
+    if (!RecordFirstOutput(runtime, bytes)) {
+        return rdma_dada::pipeline::StageStatus::Error(
+            "cannot publish lifecycle first output file");
+    }
     return rdma_dada::pipeline::StageStatus::Ok();
 }
 
@@ -1188,6 +1218,10 @@ int64_t ProcessBlock(dada_client_t* client, void* data,
         return -1;
     }
     runtime->output_block_open = false;
+    if (!RecordFirstOutput(runtime, output_bytes)) {
+        SetFailure(runtime, "cannot publish lifecycle first output file");
+        return -1;
+    }
     const std::uint64_t service_ns = ElapsedNs(service_start, WorkerClock::now());
     runtime->metrics.RecordBlock(
         data_size, output_bytes, service_ns, output_wait_ns,
@@ -1305,7 +1339,8 @@ int CloseTransfer(dada_client_t* client, std::uint64_t) {
 void PrintUsage(const char* program) {
     std::cerr << "Usage: " << program
               << " RESOLVED_OBSERVATION.json [--metrics-json PATH]"
-              << " [--ready-file PATH] [--result-json PATH]\n";
+              << " [--ready-file PATH] [--result-json PATH]"
+              << " [--first-output-file PATH --lifecycle-generation ID]\n";
 }
 
 }  // namespace
@@ -1322,12 +1357,18 @@ int main(int argc, char** argv) {
         const std::string option = argv[index];
         std::string* target = option == "--metrics-json" ? &runtime.metrics_path :
             option == "--ready-file" ? &ready_path :
+            option == "--first-output-file" ? &runtime.first_output_path :
+            option == "--lifecycle-generation" ? &runtime.lifecycle_generation :
             option == "--result-json" ? &result_path : NULL;
         if (!target || !target->empty() || argv[index + 1][0] == '\0') {
             PrintUsage(argv[0]);
             return EXIT_FAILURE;
         }
         *target = argv[index + 1];
+    }
+    if (runtime.first_output_path.empty() != runtime.lifecycle_generation.empty()) {
+        PrintUsage(argv[0]);
+        return EXIT_FAILURE;
     }
     std::string config_error;
     if (!rdma_dada::LoadResolvedObservationPlan(

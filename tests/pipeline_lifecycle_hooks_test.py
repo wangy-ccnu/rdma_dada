@@ -42,6 +42,15 @@ class PortableLifecyclePublisherTest(unittest.TestCase):
 #include <string>
 #include <unistd.h>
 int main(int argc, char** argv) {
+    if (argc == 4) {
+        bool published=false;
+        const std::string path(argv[1]);
+        if (!rdma_dada::control::PublishFirstOutputJson(path,"first",0,&published) || published) return 3;
+        const bool ok=rdma_dada::control::PublishFirstOutputJson(path,"first",64,&published);
+        if (std::string(argv[3]) == "failure") return !ok && !published ? 0 : 4;
+        if (!ok || !published) return 5;
+        return rdma_dada::control::PublishFirstOutputJson(path,"second",128,&published) ? 0 : 6;
+    }
     if (argc != 2 && argc != 3) return 2;
     const std::string path(argv[1]);
     const std::string temporary=path+".tmp."+std::to_string(getpid());
@@ -102,12 +111,21 @@ int main(int argc, char** argv) {
         self.assertEqual(self.publish(self.root/'missing'/'record.json'),1)
         self.assertEqual(list(self.root.iterdir()),[])
 
+    def test_first_positive_output_is_published_once_and_failure_is_not_progress(self):
+        for failure in (False,True):
+            path=self.root/'missing'/'first' if failure else self.path
+            result=subprocess.run([str(self.binary),str(path),'first-output',
+                                   'failure' if failure else 'success'],timeout=5)
+            self.assertEqual(result.returncode,0)
+            if not failure:self.assertEqual(path.read_bytes(),b'first')
+
 
 @unittest.skipUnless(sys.platform=='linux' and DEPLOYMENT,
                      'requires explicit Linux --deployment; real PSRDADA/CUDA gate NOT RUN')
 class NativeLifecycleHooksTest(unittest.TestCase):
     def test_ready_without_input_and_no_fabricated_completion(self):
         config=_read_json(DEPLOYMENT)
+        config['runtime']['processed_output_proof']=True
         instance=config['instances'][0]
         owner={k:instance[k] for k in ('run_id','bundle_id','server_id','gpu_id','observation_sha256')}
         owner['generation']='hooks-'+uuid.uuid4().hex
@@ -123,6 +141,7 @@ class NativeLifecycleHooksTest(unittest.TestCase):
             self.assertEqual(ready['state'],'READY',ready)
             self.assertFalse(any(ready['evidence'].values()))
             directory=Path(instance['resources']['run_dir'])
+            self.assertFalse((directory/'gpu.first-output').exists())
             records={role:json.loads((directory/(role+'.ready')).read_text())
                      for role in ('gpu','unpack','receiver')}
             self.assertEqual(len({r['config_id'] for r in records.values()}),1)

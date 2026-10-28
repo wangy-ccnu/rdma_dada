@@ -404,6 +404,19 @@ ENTRYPOINT = Path(__file__).resolve().parents[1] / 'scripts' / 'multiserver_host
 
 
 class CLITests(unittest.TestCase):
+    def test_trusted_runtime_accepts_only_legal_unpack_selectors(self):
+        import multiserver_host
+        base=dict(kind='pipeline',binaries={},environment={},ipc={},ready_timeout_seconds=1,
+                  drain_timeout_seconds=1,poll_interval_seconds=.01)
+        for storage,mode in (('window-copy','memcpy'),('direct-compute-ring','memcpy'),
+                             ('direct-compute-ring','non-temporal')):
+            multiserver_host.validate_runtime(dict(runtime=dict(base,
+                unpack_payload_storage=storage,unpack_copy_mode=mode)),False)
+        for extra in (dict(unpack_copy_mode='non-temporal'),dict(unpack_copy_mode='other'),
+                      dict(unpack_payload_storage='arbitrary argv'),dict(unpack_copy_mode=True)):
+            with self.subTest(extra=extra),self.assertRaises(HostError):
+                multiserver_host.validate_runtime(dict(runtime=dict(base,**extra)),False)
+
     def retire(self):
         return subprocess.run([sys.executable, '-B', str(ENTRYPOINT), '--deployment',
             str(self.config_path), '--development-fixture', '--retire'],

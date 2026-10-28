@@ -2,6 +2,7 @@
 #define RDMA_DADA_CONTROL_LIFECYCLE_JSON_H
 
 #include <cerrno>
+#include <cstdint>
 #include <string>
 #include <fcntl.h>
 #include <unistd.h>
@@ -30,6 +31,16 @@ inline bool PublishLifecycleJson(const std::string& path,
     if (ok) ok = link(temporary.c_str(), path.c_str()) == 0;
     if (unlink(temporary.c_str()) != 0) ok = false;
     return ok;
+}
+
+// Called only after a successful ring commit. Zero-byte closes are not output.
+inline bool PublishFirstOutputJson(const std::string& path,
+                                   const std::string& json,
+                                   std::uint64_t bytes, bool* published) {
+    if (path.empty() || *published || bytes == 0U) return true;
+    if (!PublishLifecycleJson(path, json)) return false;
+    *published = true;
+    return true;
 }
 
 }  // namespace control
