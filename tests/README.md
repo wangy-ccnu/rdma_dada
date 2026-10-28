@@ -74,6 +74,11 @@ direct IPC 的版本化入口为 `scripts/vdif_unpack_direct_integration.py`，�
 `--help`；CPU affinity由实际allowed cpuset验证，不能为凑通过悄悄减少覆盖。
 `pipeline_lifecycle_hooks_test.py --deployment ABS` 是显式Linux资源测试，不混入普通离线自测。
 
+真实多实例运行前先构建probe，并用 `multiserver_native_ipc_layout_test`（显式
+`--probe`绝对路径）核对已安装PSRDADA ABI；portable skip不能授权创建IPC。
+无输入native lifecycle hook使用独立、已验证的pipeline deployment，不消耗冻结campaign资源；
+没有版本化fixture时报告未覆盖，不手写临时编排。
+
 `pipeline_worker_resolved_integration_test` 需要配置时记录的PSRDADA绝对目录。
 设置 `PIPELINE_TEST_RESULT_ROOT` 可保留当次独立结果，否则使用并清理临时目录；
 输入、ring、进程和清理必须绑定本次归属，不按固定key清理未知资源。
@@ -95,3 +100,66 @@ direct IPC 的版本化入口为 `scripts/vdif_unpack_direct_integration.py`，�
 `scripts/multiserver_acceptance.py`。它们不是彼此的替代，具体契约见
 [控制指南](../docs/control/lifecycle.md)及各自 `--help`。
 测试数据、展开日志和清理过程留在已忽略的结果目录，不作为工程文档提交。
+
+## 多实例控制与验收
+
+普通离线控制回归不创建ring或网络流；需compiler的路径显式提供：
+
+```bash
+python3 -B -m unittest discover -s tests -p 'multiserver_*_test.py'
+python3 -B tests/multiserver_pipeline_runtime_test.py --compiler /absolute/observation_config_compile
+```
+
+SSH的显式 `multiserver_transport_test.py --remote-probe` 只证明命令往返，
+不证明监管或数据流；参数按 `--help` 提供已验证的SSH/Python/peer/known-hosts路径。
+服务器先完成Phase0、源码/二进制SHA及loader门禁，再生成短UTC窗口fixture；工具链、
+CUDA/PSRDADA实际路径和RPATH按[服务器规则](../docs/agents/testing.md)及目标机事实确认。
+capability receiver须记录 `readelf -d`、干净环境 `ldd` 及实际启动，验证传递依赖；
+仅 `LD_LIBRARY_PATH` 不足以证明secure-exec可用；不改全局ldconfig或sudo绕过。
+
+以下由服务器测试任务在HF执行；`OPERATOR_JSON`、`CAMPAIGN_ROOT`、`RESULT_ROOT`
+须为已核对的绝对路径，后两者为新目录。完整四实例六场景（18轮）入口如下，
+路径/身份/时限契约见[控制指南](../docs/control/lifecycle.md)：
+
+```bash
+python3 -B tests/fixtures/multiserver_campaign_fixture.py --operator "$OPERATOR_JSON" --output "$CAMPAIGN_ROOT"
+python3 -B scripts/multiserver_acceptance.py --suite "$CAMPAIGN_ROOT/suite.json" --output "$RESULT_ROOT"
+```
+
+安装fixture后，在各接收端逐GPU将 `precheck/HOST-gpuN.json` 作为stdin，按suite的
+`endpoints[HOST]` 中 `python_path`、`host_entrypoint`、`deployment_path` 调用同一
+`PYTHON -B ENTRYPOINT --deployment DEPLOYMENT`，不要另选入口。
+保留每次独立调用的argv/退出码/stdout/stderr；要求exit0、NEW、UNKNOWN、generation null、
+数据/EOD证据全false。检查所有接收/发送端state父目录0700；无daemon、ledger、native进程、
+ring或observation journal，receiver runs/logs父目录为空且sender未arm。
+允许并记录私有host root/agent.lock；失败不得手工补目录后继续或改写冻结UTC。
+
+新四实例正常三轮只生成所选场景，fixture和runner均加 `--normal-only`：
+
+```bash
+python3 -B tests/fixtures/multiserver_campaign_fixture.py --operator "$OPERATOR_JSON" \
+  --output "$CAMPAIGN_ROOT" --normal-only
+python3 -B scripts/multiserver_acceptance.py --suite "$CAMPAIGN_ROOT/suite.json" \
+  --output "$RESULT_ROOT" --normal-only
+```
+
+该专用suite只生成all_ready3，使用生产pipeline入口，无故障配置；默认生成仍为六场景。
+已有完整suite也可仅给runner加 `--normal-only`；所有native/NT/计数/EOD/清理门禁不变。
+结果的 `scope=NORMAL_ONLY`、`full_campaign_complete=false` 和其余场景NOT_RUN不代表完整验收。
+恢复须保持原选择参数并加 `--resume`，不重发start/故障或更新UTC。
+
+qths1 GPU0/1正常三轮使用以下入口，不生成qths2或故障任务：
+
+```bash
+python3 -B tests/fixtures/multiserver_campaign_fixture.py --operator "$OPERATOR_JSON" \
+  --output "$CAMPAIGN_ROOT" --qths1-only
+python3 -B scripts/multiserver_acceptance.py --suite "$CAMPAIGN_ROOT/suite.json" \
+  --output "$RESULT_ROOT" --normal-only --continue-packet-loss
+```
+
+operator的campaign_root须与输出的安装路径一致，首轮UTC提前120s、轮次间隔120s。
+此模式仅生成qths1两实例、四路sender和三轮all_ready，不生成qths2或故障任务；WR1024，
+不发送preparation，无warm-up，每实例UDP目标仍为8.0625Gbps。名义60s按整包组
+运行60.000256s并明示两种时长。只有完整native证据且清理PASS的缺包FAIL可继续；
+清理失败、sender/worker及其他异常立即停止，原始FAIL保留。默认生成仍为四实例六场景；
+历史16.777728s可用fixture的`--duration-seconds 16.777728`显式复现，不覆盖旧目录。

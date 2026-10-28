@@ -1,6 +1,6 @@
 # 项目状态
 
-更新：2026-10-26。多服务器功能目标分支为 `codex/multi-server-observation`；
+更新：2026-10-28。多服务器功能目标分支为 `codex/multi-server-observation`；
 direct compute/NT 在 `codex/unpack-direct-compute-window` 开发，代码已合入前者。
 
 ## 已完成与限制
@@ -15,20 +15,48 @@ NT unpack 的参数、计数、限制与权威结果路径统一见
 [机器可读验收摘要](control/evidence/unpack-nt-acceptance-20261026.json)。
 原始结果在独立结果目录，不放入 Git；不再复制逐轮表、清理台账或测试文件清单。
 单实例历史 Full 和 GPU 结果不能替代四实例验收。
+论文结果索引在 `codex/pipeline-architecture` 的 `docs/results/` 维护，
+本分支不复制该索引；单实例诊断runner和必要基线仍保留供对照测试使用。
+
+## 最近数据流结果
+
+2026-10-27三组对照均为名义60s×3（整包对齐60.000256s），无warm-up/preparation。
+A125、P1、B2、Power＋128倍MEAN、1MHz；每实例2个parser workers、2个CUDA slots，
+raw8/compute48/output48，排序窗口27 blocks、判缺失阈值416 groups；算法未改。
+qths1双GPU分配F4＋4，四实例分配F4＋4＋4＋3。下表速率为UDP数据率，不是物理线速。
+
+| 测试与权威入口 | 速率 | 逐轮结果 | 用途 |
+| --- | --- | --- | --- |
+| [qths1双GPU WR64](../.staging/qths1-only-60s-results-20261027T111012Z/result.json) | 每路8.0625Gb/s | 三轮PRODUCT_FAIL；GPU0/1缺包528/482、605/668、702/752 | 保留WR修改前对照；receiver与unpack计数一致，输出含补零 |
+| [qths1双GPU WR1024](../.staging/qths1-wr1024-60s-results-20261027T120209Z/result.json) | 每路8.0625Gb/s | 三轮PASS，零缺包 | 同拓扑仅修改WR后的三轮验收通过 |
+| [两服务器四GPU WR1024](../.staging/four-wr1024-60s-results-20261027T121832Z/result.json) | 前两轮实测合计约30.25Gb/s | PASS / PASS / INPUT_FAIL | 前两轮可复用；整体未满足三轮验收，第三轮仅作启动失败证据 |
+
+通过轮次每实例sender=receiver=unpack=14,648,500包，missing/late/duplicate=0，
+GPU各3663块、EOD闭合。F4输入/输出60,000,256,000/15,000,064B，
+F3为45,000,192,000/11,250,048B。各轮清理PASS，两台临时权限均撤销。
+源/二进制身份、实际argv、配置、逐轮计数、门禁和清理证据留在各结果目录，不另建重复报告。
+原receiver CQ/PD释放告警仍存在；WR对照不能单独证明具体丢包机制或最大速率。
+
+此前四实例WR64的16.777728s结果仍供问题回溯，不与60s三轮混算：
+[27/416首轮](../.staging/window27-normal-results-20261027T034553Z/results/summary-1.json)、
+[第2/3轮](../.staging/normal23-results-20261027T043150Z/results/summary-1.json)，三轮均缺包。
 
 ## 未完成
 
-1. **四实例 P3 验收未通过。** 最后 A125 正常场景中，qths1 两个 unpack
-   因 window pressure 退出，qths2 完成但缺包；清理通过，其余17场未运行。
-   四实例 Full、故障隔离、人工停止和断连恢复仍须由现有版本化 runner 验证。
-   先处理用户要求的120秒调度：当前 fixture 仍要求 lead600–900秒、slot600–800秒，
-   不能只改指南数字便宣称已支持。
-2. **实时业务监测和 Web/CLI 操作界面尚未实现/验收。**
+1. **四实例正常观测三轮验收。** 最新第三轮先记录qths2 GPU1启动被拒，提示原定
+   future UTC/duration与READY条件不满足；控制器停止其他实例，随后health采集到对应sender
+   的Connection refused并包装为SenderFailure。保留原INPUT_FAIL，不作为吞吐失败。
+   HF事件是回复收到时刻，远端拒绝/退出精确时刻未知；第三轮不能补造60s计数。
+   120秒为计划提前/间隔，不是已验证启动上界。未补跑或修改启动逻辑。
+2. **其他五个真实控制场景。** 准备失败回滚、正常停止、强制停止、实例故障和恢复查询未由
+   本轮normal-only执行；预生成这些场景的配置不等于已测试。并发停止/重连回归仍有
+   预期`INTERRUPTED`却返回`FAILED`的问题，用户暂缓处理；见
+   [原门禁记录](../.staging/nt120-server-results-20261026/result.json)。
+3. **实时业务监测和 Web/CLI 操作界面尚未实现/验收。**
    所需进度与安全边界见[后续接口约束](control/lifecycle.md#pending-monitoring-and-ui-contracts)。
    P3 的一次性 first-output 标记不是实时监测。
-3. **direct48 的额外边界尚未验证。** 48块 compute ring 的 CUDA 注册/GPU持块、
-   独立采样的NUMA页驻留、已编写生命周期案例之外的实际库故障注入，以及
-   严格 matched comparison/最大速率均未由本次 unpack 验收建立。
+4. **额外边界未验证。** 本轮通过实例已记录48块compute ring的CUDA注册和GPU计数，
+   但不等于独立NUMA页驻留采样、额外库故障注入或最大稳定速率验收。
 
 后续只补变更影响的测试，不因文档或界面变动重跑历史性能实验，不另造第二套 runner。
 测试要求见[验收规则](agents/testing.md)，调用见[tests](../tests/README.md)。

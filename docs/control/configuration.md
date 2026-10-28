@@ -109,6 +109,15 @@ shape/hash, local F offsets/shapes/hashes, and expanded deployment claims
 (CPU roles, NUMA, flow, execution and consumer settings). CPU/flow policy in
 this sidecar is not applied to a host by bundle generation.
 
+Deployment `execution.unpack_reorder_horizon_groups` is an optional positive
+uint64 integer. When present, the host runtime passes it to unpack as
+`--reorder-horizon-groups`; omission preserves the native default. Deployment
+validation rejects booleans, zero and values above
+`(unpack_window_blocks - 1) * (samples_per_block / samples_per_packet)`.
+The native worker also checks its resolved geometry. This selector stays in the
+deployment sidecar/argv; the existing `blocks.window_blocks` Observation mapping
+and schemas for native plans/headers are unchanged.
+
 Observation fields use the existing schema and module names: beamform followed
 by power or stokes, then integrate. Common T/S determines groups per block.
 Each local bandwidth is `nchan * channel_spacing_hz`; the F7 tail starts at

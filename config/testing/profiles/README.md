@@ -1,39 +1,20 @@
-# Passing test profiles
+# Single-instance comparison profiles
 
-Each file in this directory is an immutable host/topology baseline extracted
-from a retained, reproducible PASS result. A profile is not created from chat
-summaries, dry runs, or a manually reconstructed command.
+These profiles support `scripts/task8c_rate_point.py`; they are not deployment
+defaults for the multi-server controller. Multi-server placement belongs in its
+deployment configuration, not a copy of these historical test settings.
 
-Normal `--execute` and `--preflight-only` runs load a profile with
-`--baseline-profile`. Explicit changes require `--experiment-name`; the
-controller records every changed field before creating a ring or process.
+Load with `--baseline-profile`; changes require `--experiment-name` and are
+recorded before resources are created. Keep CPU roles, NUMA, queue/ring geometry,
+preparation and source ports explicit. Full/GPU cases also require GPU and sink
+placement. Do not silently substitute scheduler defaults.
 
-GPU and full profiles must record `gpu_worker_cpu`, `sink_cpu_list` and
-NUMA placement. A legacy profile may use one `numa_node`; split placement uses
-`ingress_numa_node` for the raw ring/receiver and `processing_numa_node` for
-unpack, compute/output rings, GPU worker and sink. Receive/unpack profiles must
-record receiver, coordinator, parser, writer and sink placement plus queue
-geometry, the preparation interval and both Station source ports.
-Scheduler-default placement or suite-derived source ports are not an accepted
-baseline.
+- `qths1-unpack-30gbps-60s-v1.json`: historical ingress/unpack baseline.
+- `qths1-unpack-30p2505gbps-60s-a469-v1.json`: A469 upstream baseline extracted
+  from the accepted Full Power suite; covers receiver/raw/unpack, not GPU acceptance.
 
-The accepted qths1 ingress/unpack baseline is
-`qths1-unpack-30gbps-60s-v1.json`. A `full` run may inherit this `unpack`
-profile to keep the receiver/raw/unpack seam unchanged while adding GPU and
-output-ring roles. Changes to inherited fields remain named experiments.
-
-The production A=469 upstream profile is
-`qths1-unpack-30p2505gbps-60s-a469-v1.json`. It is extracted from the accepted
-60-second Full Power suite and covers only the shared receiver/raw/unpack
-boundary. A single-worker comparison loads this profile and overrides only
-`worker_cpu_list` under an explicit experiment name; the comparison result does
-not replace the parallel baseline.
-
-When no accepted profile exists, the only allowed formal bootstrap name is
-`bootstrap-<pipeline-stage>-v1`. A bootstrap run is a candidate only. It becomes
-an accepted profile after the remote result, process ledger, cleanup state, raw
-evidence SHA256, and suite manifest all validate.
-
-The accepted profile was extracted from the retained warm-up plus three
-measured PASS suite named in its `source_result`; it was not reconstructed from
-a chat summary.
+Preserve baselines used by retained results. A new profile must cite verified
+PASS evidence through `source_result`, not a chat summary or dry run. With no
+baseline, `bootstrap-<pipeline-stage>-v1` creates only a candidate until accepted.
+Keep one reusable profile per distinct baseline; per-run overrides and results
+belong in the ignored suite directory, not new date/rate-specific profile copies.
