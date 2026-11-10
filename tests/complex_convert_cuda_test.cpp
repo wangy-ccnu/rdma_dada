@@ -1,5 +1,6 @@
 #include "rdma_dada/modules/complex_convert/complex_convert_module.h"
 #include "rdma_dada/pipeline/complex32.h"
+#include "numerical_evidence.h"
 
 #include <cuda_runtime.h>
 
@@ -13,6 +14,7 @@
 namespace {
 
 int failures = 0;
+std::vector<numerical_evidence::CaseEvidence> evidence_cases;
 
 void Expect(bool condition, const std::string& message) {
     if (!condition) {
@@ -218,6 +220,21 @@ void RunCase(const std::string& format, std::uint64_t nchan,
     Expect(std::memcmp(&reference[0], &result[0],
                        result.size() * sizeof(result[0])) == 0,
            format + " CUDA output exactly matches CPU ATFP oracle");
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "atfp-" + format + "-transpose";
+    evidence.input = numerical_evidence::Tensor(
+        "ATFP", format,
+        std::vector<std::uint64_t>{nant, actual_t, nchan, npol},
+        static_cast<std::uint64_t>(host_input.size()));
+    evidence.output = numerical_evidence::Tensor(
+        "TFPA", "CF32",
+        std::vector<std::uint64_t>{actual_t, nchan, npol, nant},
+        static_cast<std::uint64_t>(result.size() * sizeof(result[0])));
+    evidence.absolute_tolerance = 1.0e-5;
+    evidence.relative_tolerance = 1.0e-5;
+    evidence.errors = numerical_evidence::MeasureComplex(
+        &result[0], &reference[0], result.size());
+    evidence_cases.push_back(evidence);
 
     Expect(cuda_module.Finish().ok(), format + " module finishes");
     cudaStreamDestroy(stream);
@@ -232,8 +249,11 @@ int main(int argc, char** argv) {
         std::cout << "Usage: complex_convert_cuda_test\n";
         return 0;
     }
-    if (argc != 1) {
-        std::cerr << "Usage: complex_convert_cuda_test\n";
+    std::string result_json;
+    if (argc == 3 && std::string(argv[1]) == "--result-json") {
+        result_json = argv[2];
+    } else if (argc != 1) {
+        std::cerr << "Usage: complex_convert_cuda_test [--result-json PATH]\n";
         return 2;
     }
     int device_count = 0;
@@ -247,6 +267,12 @@ int main(int argc, char** argv) {
     RunCase("CI16", 17, 2, 3, 2, 2, 0.125, 202, false); // Q=68.
     RunCase("CI8", 65, 1, 37, 3, 3, 0.5, 203, false);  // 37x195.
 
+    if (!result_json.empty() && !numerical_evidence::WriteEvidence(
+            result_json, "complex_convert", "CUDA", evidence_cases,
+            failures == 0)) {
+        std::cerr << "FAIL: cannot write numerical evidence\n";
+        ++failures;
+    }
     if (failures != 0) return 1;
     std::cout << "complex_convert_cuda_test passed\n";
     return 0;

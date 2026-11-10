@@ -39,26 +39,28 @@ class CoherencyNumericalEvidenceTest(unittest.TestCase):
         self.assertEqual(result["test_result"], "PASS")
         self.assertEqual(result["module"], "stokes")
         self.assertEqual(result["backend"], "CPU_REFERENCE")
-        self.assertEqual(result["input"], {
+        self.assertEqual(len(result["cases"]), 1)
+        case = result["cases"][0]
+        self.assertEqual(case["case_id"], "known-coherency-values")
+        self.assertEqual(case["input"], {
             "order": "TFPB",
             "sample_format": "CF32",
             "shape": [2, 2, 2, 2],
             "bytes": 128,
         })
-        self.assertEqual(result["output"], {
+        self.assertEqual(case["output"], {
             "order": "TFBS",
             "sample_format": "F32",
             "products": ["AA", "BB", "AB_REAL", "AB_IMAG"],
             "shape": [2, 2, 2, 4],
             "bytes": 128,
         })
-        self.assertEqual(result["derived_reference"]["products"], [
+        self.assertEqual(case["derived_reference"]["products"], [
             "I", "Q", "U", "V",
         ])
-        self.assertEqual(result["derived_reference"]["shape"], [2, 2, 2, 4])
-        self.assertEqual(result["integration"], {"enabled": False})
+        self.assertEqual(case["derived_reference"]["shape"], [2, 2, 2, 4])
 
-        errors = result["errors"]
+        errors = case
         self.assertEqual(errors["absolute_tolerance"], 1e-6)
         self.assertEqual(errors["relative_tolerance"], 1e-6)
         self.assertLessEqual(errors["max_absolute"], errors["absolute_tolerance"])
@@ -66,7 +68,7 @@ class CoherencyNumericalEvidenceTest(unittest.TestCase):
         self.assertEqual(errors["nan_count"], 0)
         self.assertEqual(errors["inf_count"], 0)
 
-        derived_errors = result["derived_reference"]["errors"]
+        derived_errors = case["derived_reference"]["errors"]
         self.assertLessEqual(
             derived_errors["max_absolute"], errors["absolute_tolerance"]
         )
@@ -98,25 +100,26 @@ class CoherencyNumericalEvidenceTest(unittest.TestCase):
         self.assertEqual(result["test_result"], "PASS")
         self.assertEqual(result["module"], "stokes")
         self.assertEqual(result["backend"], "CUDA")
-        self.assertEqual(result["input"]["shape"], [2, 2, 2, 2])
-        self.assertEqual(result["input"]["bytes"], 128)
-        self.assertEqual(result["output"]["shape"], [2, 2, 2, 4])
-        self.assertEqual(result["output"]["bytes"], 128)
-        self.assertEqual(result["output"]["products"], [
+        self.assertEqual(len(result["cases"]), 1)
+        case = result["cases"][0]
+        self.assertEqual(case["input"]["shape"], [2, 2, 2, 2])
+        self.assertEqual(case["input"]["bytes"], 128)
+        self.assertEqual(case["output"]["shape"], [2, 2, 2, 4])
+        self.assertEqual(case["output"]["bytes"], 128)
+        self.assertEqual(case["output"]["products"], [
             "AA", "BB", "AB_REAL", "AB_IMAG",
         ])
-        self.assertEqual(result["derived_reference"]["products"], [
+        self.assertEqual(case["derived_reference"]["products"], [
             "I", "Q", "U", "V",
         ])
-        self.assertEqual(result["integration"], {"enabled": False})
-        errors = result["errors"]
+        errors = case
         self.assertEqual(errors["absolute_tolerance"], 1e-5)
         self.assertEqual(errors["relative_tolerance"], 1e-5)
         self.assertLessEqual(errors["max_absolute"], errors["absolute_tolerance"])
         self.assertLessEqual(errors["max_relative"], errors["relative_tolerance"])
         self.assertEqual(errors["nan_count"], 0)
         self.assertEqual(errors["inf_count"], 0)
-        derived_errors = result["derived_reference"]["errors"]
+        derived_errors = case["derived_reference"]["errors"]
         self.assertLessEqual(
             derived_errors["max_absolute"], errors["absolute_tolerance"]
         )

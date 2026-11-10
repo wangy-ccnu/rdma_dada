@@ -1,0 +1,72 @@
+{
+  "results": [
+    {
+      "binary_sha256": {
+        "beamform_cuda_fp32_test": "660cfe8dde567040e2cfe22ca939ba12c7ef2a9084ede5a3b9bb23042b6e8236",
+        "beamform_module_test": "4ae3c93c5e0af01a537019c190f3905f675e067d1e1860559ddfe824dbcf41d2",
+        "complex_convert_cuda_test": "82c9dde3810dcd1e9e918b3fae80939194d475a009da07fbab94e35f6d1f5175",
+        "complex_convert_module_test": "e63909b27243cb94d99de00905731531cec02473a36c4760e047d3b3dedc49a9",
+        "power_cuda_test": "1afee8d61fa93a0694a2dd18e8af14ecbeb3181f8851588572fdd496e4710f04",
+        "power_module_test": "54f34b4c001163297206974143da34f3827768f3f6979748178efb936f37ed01",
+        "stokes_cuda_test": "d417ad8fefb38dd6d9ecfd647fbd1097a245ba9bc0bf9f1c73d6390d55745406",
+        "stokes_module_test": "9e38ee555ece137b750b87f45222cbc267e403c59b1e76dc08000834ccf78c31",
+        "time_integrate_cuda_test": "ae6705847e65074acf970a26747f2cd26c4d3876a06d6a2c9dbb42bec7816774",
+        "time_integrate_module_test": "8ea1ddee53819106e8a0c163063e70924b1938cd5431a243b460e6bfcfd08f12"
+      },
+      "cleanup_result": "PASS",
+      "completed_repetitions": 3,
+      "coverage": [
+        {
+          "backend": "CPU_REFERENCE",
+          "module": "beamform"
+        },
+        {
+          "backend": "CUDA",
+          "module": "beamform"
+        },
+        {
+          "backend": "CPU_REFERENCE",
+          "module": "complex_convert"
+        },
+        {
+          "backend": "CUDA",
+          "module": "complex_convert"
+        },
+        {
+          "backend": "CPU_REFERENCE",
+          "module": "power"
+        },
+        {
+          "backend": "CUDA",
+          "module": "power"
+        },
+        {
+          "backend": "CPU_REFERENCE",
+          "module": "stokes"
+        },
+        {
+          "backend": "CUDA",
+          "module": "stokes"
+        },
+        {
+          "backend": "CPU_REFERENCE",
+          "module": "time_integrate"
+        },
+        {
+          "backend": "CUDA",
+          "module": "time_integrate"
+        }
+      ],
+      "module_backend_count": 10,
+      "promoted_utc": "2026-09-06T02:22:11.276925+00:00",
+      "required_repetitions": 3,
+      "result_path": "module-suites/module-numerical-20260906T100000Z",
+      "source_manifest_sha256": "78caef87ec69d9231f667c17900d3180a7f0e6da80d7aaea41ae7d7831dd0bdf",
+      "suite_id": "module-numerical-20260906T100000Z",
+      "suite_manifest_sha256": "a05695effc2866d1ea6139bf0ea5179dc08f9642f85f26ba670374756fe8e397",
+      "summary_sha256": "a59c4e7dcd6fd75233c5bd40611f6880a77d62105bf1a329a0a4881d31cfb6e4",
+      "test_result": "PASS"
+    }
+  ],
+  "schema_version": 1
+}

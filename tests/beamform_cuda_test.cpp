@@ -1,4 +1,5 @@
 #include "rdma_dada/modules/beamform/beamform_module.h"
+#include "numerical_evidence.h"
 
 #include <cuda_runtime_api.h>
 
@@ -21,7 +22,8 @@ void PrintUsage(std::ostream& output, const char* program) {
            << "                the test may create a temporary fixture\n"
            << "  FP32|TF32     cuBLAS compute mode to validate\n\n"
            << "Options:\n"
-           << "  -h, --help    Show this help message\n\n"
+           << "  -h, --help          Show this help message\n"
+           << "  --result-json PATH  Write machine-readable numerical evidence\n\n"
            << "Exit codes: 0=passed/help, 1=failed, 2=invalid usage, "
               "77=no CUDA device\n";
 }
@@ -80,7 +82,10 @@ int main(int argc, char** argv) {
         PrintUsage(std::cout, argv[0]);
         return 0;
     }
-    if (argc != 3) {
+    std::string result_json;
+    if (argc == 5 && std::string(argv[3]) == "--result-json") {
+        result_json = argv[4];
+    } else if (argc != 3) {
         PrintUsage(std::cerr, argv[0]);
         return 2;
     }
@@ -210,6 +215,18 @@ int main(int argc, char** argv) {
         ExpectNear(host_output[i].imag, expected[i].imag,
                    "CUDA multi-frame/batch imaginary");
     }
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "known-beamform-values";
+    evidence.input = numerical_evidence::Tensor(
+        "TFPA", "CF32", std::vector<std::uint64_t>{2, 2, 1, 2},
+        sizeof(host_input));
+    evidence.output = numerical_evidence::Tensor(
+        "TFPB", "CF32", std::vector<std::uint64_t>{2, 2, 1, 2},
+        sizeof(host_output));
+    evidence.absolute_tolerance = 1.0e-5;
+    evidence.relative_tolerance = 1.0e-5;
+    evidence.errors = numerical_evidence::MeasureComplex(
+        host_output, expected, sizeof(expected) / sizeof(expected[0]));
 
     status = module.Finish();
     Expect(status.ok(), "finish CUDA beamform module");
@@ -217,6 +234,14 @@ int main(int argc, char** argv) {
     cudaFree(device_output);
     cudaStreamDestroy(stream);
     if (created_weights) std::remove(weights_path.c_str());
+
+    if (!result_json.empty() && !numerical_evidence::WriteEvidence(
+            result_json, "beamform", "CUDA",
+            std::vector<numerical_evidence::CaseEvidence>{evidence},
+            failures == 0)) {
+        std::cerr << "FAIL: cannot write numerical evidence\n";
+        ++failures;
+    }
 
     if (failures != 0) return 1;
     std::cout << "beamform_cuda_test passed\n";

@@ -1,5 +1,6 @@
 #include "rdma_dada/modules/power/power_module.h"
 #include "rdma_dada/pipeline/complex32.h"
+#include "numerical_evidence.h"
 
 #include <cuda_runtime_api.h>
 
@@ -16,7 +17,8 @@ void PrintUsage(std::ostream& output, const char* program) {
     output << "Usage: " << program << " [OPTIONS]\n"
            << "Run the CUDA power-detection correctness test on CUDA device 0.\n\n"
            << "Options:\n"
-           << "  -h, --help  Show this help message\n\n"
+           << "  -h, --help          Show this help message\n"
+           << "  --result-json PATH  Write machine-readable numerical evidence\n\n"
            << "Exit codes: 0=passed/help, 1=failed, 2=invalid usage, "
               "77=no CUDA device\n";
 }
@@ -44,7 +46,10 @@ int main(int argc, char** argv) {
         PrintUsage(std::cout, argv[0]);
         return 0;
     }
-    if (argc != 1) {
+    std::string result_json;
+    if (argc == 3 && std::string(argv[1]) == "--result-json") {
+        result_json = argv[2];
+    } else if (argc != 1) {
         std::cerr << "Error: unexpected command-line argument\n";
         PrintUsage(std::cerr, argv[0]);
         return 2;
@@ -151,6 +156,19 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
         ExpectNear(host_output[i], expected[i], "CUDA known power value");
     }
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "known-power-values";
+    evidence.input = numerical_evidence::Tensor(
+        "TFPB", "CF32", std::vector<std::uint64_t>{2, 2, 2, 2},
+        sizeof(host_input));
+    evidence.output = numerical_evidence::Tensor(
+        "TFPB", "F32", std::vector<std::uint64_t>{2, 2, 2, 2},
+        sizeof(host_output));
+    evidence.output.products.push_back("POWER");
+    evidence.absolute_tolerance = 1.0e-5;
+    evidence.relative_tolerance = 1.0e-5;
+    evidence.errors = numerical_evidence::MeasureReal(
+        host_output, expected, sizeof(expected) / sizeof(expected[0]));
 
     const rdma_dada::pipeline::BlockExecutionContext default_stream_context = {
         rdma_dada::pipeline::ExecutionBackend::kCuda, 0, NULL
@@ -164,6 +182,13 @@ int main(int argc, char** argv) {
     cudaFree(device_output);
     cudaStreamDestroy(stream);
 
+    if (!result_json.empty() && !numerical_evidence::WriteEvidence(
+            result_json, "power", "CUDA",
+            std::vector<numerical_evidence::CaseEvidence>{evidence},
+            failures == 0)) {
+        std::cerr << "FAIL: cannot write numerical evidence\n";
+        ++failures;
+    }
     if (failures != 0) return 1;
     std::cout << "power_cuda_test passed\n";
     return 0;

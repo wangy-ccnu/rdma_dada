@@ -1,4 +1,5 @@
 #include "rdma_dada/modules/beamform/beamform_module.h"
+#include "numerical_evidence.h"
 
 #include <cmath>
 #include <cstdio>
@@ -103,8 +104,12 @@ rdma_dada::pipeline::StageParameters MakeParameters(
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::cerr << "usage: beamform_module_test WEIGHTS_PATH\n";
+    std::string result_json;
+    if (argc == 4 && std::string(argv[2]) == "--result-json") {
+        result_json = argv[3];
+    } else if (argc != 2) {
+        std::cerr << "usage: beamform_module_test WEIGHTS_PATH "
+                     "[--result-json PATH]\n";
         return 2;
     }
     const std::string weights_path = argv[1];
@@ -170,6 +175,21 @@ int main(int argc, char** argv) {
     ExpectNear(output_data[0].imag, 5.0f, "beam 0 imaginary");
     ExpectNear(output_data[1].real, 9.0f, "beam 1 real");
     ExpectNear(output_data[1].imag, 5.0f, "beam 1 imaginary");
+    const Complex32 expected_output[] = {
+        {-3.0f, 5.0f}, {9.0f, 5.0f}
+    };
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "known-beamform-values";
+    evidence.input = numerical_evidence::Tensor(
+        "TFPA", "CF32", std::vector<std::uint64_t>{1, 1, 1, 2},
+        sizeof(input_data));
+    evidence.output = numerical_evidence::Tensor(
+        "TFPB", "CF32", std::vector<std::uint64_t>{1, 1, 1, 2},
+        sizeof(output_data));
+    evidence.absolute_tolerance = 1.0e-6;
+    evidence.relative_tolerance = 1.0e-6;
+    evidence.errors = numerical_evidence::MeasureComplex(
+        output_data, expected_output, 2);
 
     rdma_dada::pipeline::OutputBlock short_output = {
         reinterpret_cast<std::uint8_t*>(output_data),
@@ -218,6 +238,7 @@ int main(int argc, char** argv) {
         int16_input_header, mismatch_parameters, &output_header);
     Expect(!status.ok(), "NPY B dimension must match configured NBEAM");
 
+#ifndef RDMA_DADA_TEST_BUILD_WITH_CUDA
     rdma_dada::modules::beamform::BeamformModule unavailable_cuda_module;
     rdma_dada::pipeline::StageParameters unavailable_cuda_parameters =
         int16_parameters;
@@ -227,9 +248,17 @@ int main(int argc, char** argv) {
         int16_input_header, unavailable_cuda_parameters, &output_header);
     Expect(!status.ok(),
            "a non-CUDA build rejects the CUDA execution backend");
+#endif
 
     std::remove(weights_path.c_str());
     std::remove(int16_path.c_str());
+    if (!result_json.empty() && !numerical_evidence::WriteEvidence(
+            result_json, "beamform", "CPU_REFERENCE",
+            std::vector<numerical_evidence::CaseEvidence>{evidence},
+            failures == 0)) {
+        std::cerr << "FAIL: cannot write numerical evidence\n";
+        ++failures;
+    }
     if (failures != 0) return 1;
     std::cout << "beamform_module_test passed\n";
     return 0;

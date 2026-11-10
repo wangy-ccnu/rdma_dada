@@ -1,4 +1,5 @@
 #include "rdma_dada/modules/time_integrate/time_integrate_module.h"
+#include "numerical_evidence.h"
 
 #include <cuda_runtime_api.h>
 
@@ -15,7 +16,8 @@ void PrintUsage(std::ostream& output, const char* program) {
     output << "Usage: " << program << " [OPTIONS]\n"
            << "Run the CUDA time-integration correctness test on CUDA device 0.\n\n"
            << "Options:\n"
-           << "  -h, --help  Show this help message\n\n"
+           << "  -h, --help          Show this help message\n"
+           << "  --result-json PATH  Write machine-readable numerical evidence\n\n"
            << "Exit codes: 0=passed/help, 1=failed, 2=invalid usage, "
               "77=no CUDA device\n";
 }
@@ -43,7 +45,10 @@ int main(int argc, char** argv) {
         PrintUsage(std::cout, argv[0]);
         return 0;
     }
-    if (argc != 1) {
+    std::string result_json;
+    if (argc == 3 && std::string(argv[1]) == "--result-json") {
+        result_json = argv[2];
+    } else if (argc != 1) {
         std::cerr << "Error: unexpected command-line argument\n";
         PrintUsage(std::cerr, argv[0]);
         return 2;
@@ -149,6 +154,57 @@ int main(int argc, char** argv) {
         ExpectNear(host_output[i], expected[i],
                    "known CUDA TFBS mean value");
     }
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "tfbs-mean";
+    evidence.input = numerical_evidence::Tensor(
+        "TFBS", "F32", std::vector<std::uint64_t>{4, 1, 1, 4},
+        sizeof(host_input));
+    evidence.input.products = std::vector<std::string>{
+        "AA", "BB", "AB_REAL", "AB_IMAG"};
+    evidence.output = numerical_evidence::Tensor(
+        "TFBS", "F32", std::vector<std::uint64_t>{2, 1, 1, 4},
+        sizeof(host_output));
+    evidence.output.products = evidence.input.products;
+    evidence.absolute_tolerance = 1.0e-5;
+    evidence.relative_tolerance = 1.0e-5;
+    evidence.errors = numerical_evidence::MeasureReal(
+        host_output, expected, sizeof(expected) / sizeof(expected[0]));
+    evidence.integration_operation = "MEAN";
+    evidence.integration_length = 2;
+    std::vector<numerical_evidence::CaseEvidence> evidence_cases{evidence};
+
+    rdma_dada::pipeline::StageParameters sum_parameters;
+    sum_parameters.SetString("EXECUTION_BACKEND", "CUDA");
+    sum_parameters.SetUint64("CUDA_DEVICE", 0);
+    sum_parameters.SetUint64("INTEGRATION_LENGTH", 2);
+    sum_parameters.SetString("INTEGRATION_OPERATION", "SUM");
+    rdma_dada::modules::time_integrate::TimeIntegrateModule sum_module;
+    rdma_dada::pipeline::Metadata sum_output_header;
+    status = sum_module.ConfigureHeader(
+        input_header, sum_parameters, &sum_output_header);
+    Expect(status.ok(), "CUDA TFBS sum integration configures");
+    status = sum_module.ProcessBlock(input, &output, context);
+    Expect(status.ok(), "enqueue CUDA sum integration kernel");
+    Expect(cudaMemcpyAsync(host_output, device_output, sizeof(host_output),
+                           cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+           "enqueue CUDA sum output copy");
+    Expect(cudaStreamSynchronize(stream) == cudaSuccess,
+           "wait for CUDA sum result");
+    const float sum_expected[] = {
+        11.0f, 22.0f, 33.0f, 44.0f,
+        55.0f, 66.0f, 77.0f, 88.0f
+    };
+    for (std::size_t i = 0;
+         i < sizeof(sum_expected) / sizeof(sum_expected[0]); ++i) {
+        ExpectNear(host_output[i], sum_expected[i], "known CUDA TFBS sum value");
+    }
+    numerical_evidence::CaseEvidence sum_evidence = evidence;
+    sum_evidence.case_id = "tfbs-sum";
+    sum_evidence.errors = numerical_evidence::MeasureReal(
+        host_output, sum_expected,
+        sizeof(sum_expected) / sizeof(sum_expected[0]));
+    sum_evidence.integration_operation = "SUM";
+    evidence_cases.push_back(sum_evidence);
 
     const rdma_dada::pipeline::BlockExecutionContext default_stream_context = {
         rdma_dada::pipeline::ExecutionBackend::kCuda, 0, NULL
@@ -158,10 +214,18 @@ int main(int argc, char** argv) {
 
     status = module.Finish();
     Expect(status.ok(), "finish CUDA integration module");
+    status = sum_module.Finish();
+    Expect(status.ok(), "finish CUDA sum integration module");
     cudaFree(device_input);
     cudaFree(device_output);
     cudaStreamDestroy(stream);
 
+    if (!result_json.empty() && !numerical_evidence::WriteEvidence(
+            result_json, "time_integrate", "CUDA", evidence_cases,
+            failures == 0)) {
+        std::cerr << "FAIL: cannot write numerical evidence\n";
+        ++failures;
+    }
     if (failures != 0) return 1;
     std::cout << "time_integrate_cuda_test passed\n";
     return 0;

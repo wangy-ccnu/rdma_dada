@@ -63,6 +63,14 @@ Additional repetitions may be required for timing-sensitive or intermittent
 failures. Reports include every run; do not discard failed runs or select only
 the best result.
 
+CPU/CUDA numerical correctness uses the separate versioned
+`scripts/module_numerical_suite.py` runner. A formal module suite executes the
+CPU reference and CUDA implementations of complex conversion/transpose,
+beamforming, Power, coherency products and time integration three times with
+the same deterministic inputs. Each repetition records tensor order, shape and
+bytes, tolerances, maximum absolute/relative error and NaN/Inf counts. This
+suite does not create PSRDADA rings or exercise RDMA, unpack or Full data flow.
+
 ## Required result artifacts
 
 The controller exposes exactly four formal boundaries:
@@ -257,6 +265,20 @@ must verify the remote suite manifest, record `source_host`, remote suite root
 and the development source-manifest SHA in `origin.json`, and atomically publish
 the immutable suite. `catalog.json` and `catalog.csv` are deterministic derived
 views and are never edited as evidence.
+
+Numerical module suites have no rate-point topology, so they use a separate
+namespace and index:
+
+```text
+test-results/module-suites/<suite-id>/
+test-results/module-catalog.json
+docs/results/accepted-module-results.json
+```
+
+Use `scripts/module_numerical_suite.py import|query|promote` for this namespace.
+Only a complete three-repetition PASS may be promoted. Reporting tasks resolve
+the tracked module index first, then read the indexed suite's `preflight.json`,
+`summary.json` and `runs/*.json`; the bounded evidence logs are audit-only.
 
 Reporting tasks query by suite ID, topology, target rate, result, cleanup
 result, date or passing-profile identity. They read only the selected suite's

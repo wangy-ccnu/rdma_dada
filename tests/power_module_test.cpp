@@ -1,5 +1,6 @@
 #include "rdma_dada/modules/power/power_module.h"
 #include "rdma_dada/pipeline/complex32.h"
+#include "numerical_evidence.h"
 
 #include <cmath>
 #include <cstdint>
@@ -48,7 +49,14 @@ rdma_dada::pipeline::StageParameters MakeHostParameters() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string result_json;
+    if (argc == 3 && std::string(argv[1]) == "--result-json") {
+        result_json = argv[2];
+    } else if (argc != 1) {
+        std::cerr << "Usage: " << argv[0] << " [--result-json PATH]\n";
+        return 2;
+    }
     typedef rdma_dada::pipeline::Complex32 Complex32;
     rdma_dada::modules::power::PowerModule module;
     const rdma_dada::pipeline::Metadata input_header = MakeInputHeader();
@@ -121,6 +129,19 @@ int main() {
     for (std::size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
         ExpectNear(output_data[i], expected[i], "known power value");
     }
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "known-power-values";
+    evidence.input = numerical_evidence::Tensor(
+        "TFPB", "CF32", std::vector<std::uint64_t>{2, 2, 2, 2},
+        sizeof(input_data));
+    evidence.output = numerical_evidence::Tensor(
+        "TFPB", "F32", std::vector<std::uint64_t>{2, 2, 2, 2},
+        sizeof(output_data));
+    evidence.output.products.push_back("POWER");
+    evidence.absolute_tolerance = 1.0e-6;
+    evidence.relative_tolerance = 1.0e-6;
+    evidence.errors = numerical_evidence::MeasureReal(
+        output_data, expected, sizeof(expected) / sizeof(expected[0]));
 
     rdma_dada::pipeline::OutputBlock short_output = output;
     short_output.capacity = sizeof(output_data) - sizeof(float);
@@ -198,6 +219,13 @@ int main() {
     status = module.ProcessBlock(input, &output, host_context);
     Expect(!status.ok(), "Power cannot process after Finish");
 
+    if (!result_json.empty() && !numerical_evidence::WriteEvidence(
+            result_json, "power", "CPU_REFERENCE",
+            std::vector<numerical_evidence::CaseEvidence>{evidence},
+            failures == 0)) {
+        std::cerr << "FAIL: cannot write numerical evidence\n";
+        ++failures;
+    }
     if (failures != 0) return 1;
     std::cout << "power_module_test passed\n";
     return 0;

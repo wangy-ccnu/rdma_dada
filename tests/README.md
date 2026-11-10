@@ -68,6 +68,7 @@ ctest --test-dir build-linux --output-on-failure
 | `task8c_profiles_test` | `task8c_profiles_test.py` | 验证 passing profile 严格 schema、原文件 SHA、默认填充、显式覆盖和逐字段 drift | 找到 Python 3 |
 | `task8c_artifacts_test` | `task8c_artifacts_test.py` | 验证紧凑结果文件集、完整进程生命周期、角色数量和 SHA256 manifest | 找到 Python 3 |
 | `task8c_catalog_test` | `task8c_catalog_test.py` | 验证 compact suite 的严格 manifest/路径检查、SHA 绑定 GPU telemetry、原子导入、确定性 JSON/CSV Catalog、选择性查询和显式证据提升 | 找到 Python 3；不访问网络或 Git |
+| `module_numerical_suite_test` | `module_numerical_suite_test.py` | 验证 CPU/CUDA 数值 suite 的十项覆盖、固定三轮、shape/bytes、误差/容差、NaN/Inf、失败即停、manifest、导入/查询/提升幂等性 | 找到 Python 3；不访问网络或 Git |
 | `generate_source_manifest_test` | `generate_source_manifest_test.py` | 验证不依赖 Git 的确定性源码 manifest allowlist、排序与排除规则 | 找到 Python 3 |
 | `pipeline_worker_metrics_test` | `pipeline_worker_metrics_test.cpp` | 验证 GPU worker block/byte/service/output-wait/CUDA timing，以及 staged submitted/completed/published、inflight、乱序、slot/writer wait、staging copy 和内存预算聚合与原子 JSON 落盘 | `BUILD_TESTING=ON` |
 | `atfp_throughput_campaign_test` | `atfp_throughput_campaign_test.py` | 验证物理线速换算、1–40 Gbps 固定扫描、0.5 Gbps 二分、正式 CLI 和 source SHA 门禁 | 找到 Python 3；不连接远端服务器 |
@@ -367,8 +368,8 @@ bootstrap 与后续 accepted GPU profile 都必须显式设置 `--gpu-worker-cpu
 sender 的约 30 Gbps、60 秒 Full warm-up+3。Power 已完成 GPU-only direct/1 与 staged/3
 匹配性能门禁；对应 suite 为 `gpu-30Gbps-60s-20260829T113850Z` 与
 `gpu-30Gbps-60s-20260829T114602Z`，两者均为 60 秒 warm-up+3 且 writer 实测速率约
-30.36751 Gbps，staged `max_inflight=3`。coherency GPU-only 仍待执行；Full PASS 不替代
-该模块级对照。
+30.36751 Gbps，staged `max_inflight=3`。coherency/Stokes 已完成生产几何 Full
+warm-up+3 数值与整链验收；当前论文范围不再要求额外 GPU-only 压力对照。
 
 ### 紧凑结果 Catalog
 
@@ -397,6 +398,28 @@ python3 scripts/task8c_catalog.py query \
 只有用户明确选定的证据才能通过 `promote` 写入
 `docs/results/accepted-results.json`。这里的“accepted evidence”可以是可复现的失败边界，
 不等价于产品 PASS；命令不会执行 Git 提交或推送。
+
+### 数值模块 Suite
+
+CPU/CUDA 数值正确性使用独立的 compact suite，避免与有速率语义的
+receive/unpack/gpu/full Catalog 混用。服务器 fresh CUDA build 完成后执行：
+
+```bash
+python3 scripts/module_numerical_suite.py run \
+  --ctest /home/user/wy/tools/cmake-3.31.12/bin/ctest \
+  --build-dir /absolute/fresh-cuda-build \
+  --suite-config config/testing/module-numerical-suite.json \
+  --source-manifest config/testing/atfp-throughput-source-manifest.sha256 \
+  --result-root /absolute/module-result-root \
+  --suite-id module-numerical-<UTC>
+```
+
+该入口固定执行三轮，每轮覆盖 Convert、Beamform、Power、Stokes 和
+TimeIntegrate 的 CPU reference/CUDA 共十项。成功工件只保留
+`preflight.json`、`summary.json`、`runs/*.json`、每轮 bounded evidence log
+和 `MANIFEST.sha256`。导入、查询和用户批准后的提升分别使用
+`import`、`query`、`promote` 子命令；提升目标为
+`docs/results/accepted-module-results.json`。
 
 NUMA 分区回归验证 `--ingress-numa-node` 只约束 raw ring 与 `rdma2dada`，
 `--processing-numa-node` 约束 unpack、compute/output ring、GPU worker 和 sink。

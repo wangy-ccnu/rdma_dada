@@ -89,6 +89,7 @@ bool WriteEvidence(
            << (failures == 0 ? "PASS" : "FAIL") << "\",\n"
            << "  \"module\": \"stokes\",\n"
            << "  \"backend\": \"CUDA\",\n"
+           << "  \"cases\": [{\"case_id\": \"known-coherency-values\",\n"
            << "  \"input\": {\"order\": \"TFPB\", "
               "\"sample_format\": \"CF32\", \"shape\": [2, 2, 2, 2], "
               "\"bytes\": 128},\n"
@@ -97,20 +98,19 @@ bool WriteEvidence(
               "\"products\": [\"AA\", \"BB\", \"AB_REAL\", "
               "\"AB_IMAG\"], \"shape\": [2, 2, 2, 4], "
               "\"bytes\": 128},\n"
-           << "  \"integration\": {\"enabled\": false},\n"
-           << "  \"errors\": {\"absolute_tolerance\": 0.00001, "
+           << "  \"absolute_tolerance\": 0.00001, "
               "\"relative_tolerance\": 0.00001, "
               "\"max_absolute\": " << product_errors.max_absolute
            << ", \"max_relative\": " << product_errors.max_relative
            << ", \"nan_count\": " << product_errors.nan_count
-           << ", \"inf_count\": " << product_errors.inf_count << "},\n"
+           << ", \"inf_count\": " << product_errors.inf_count << ",\n"
            << "  \"derived_reference\": {\"products\": "
               "[\"I\", \"Q\", \"U\", \"V\"], "
               "\"shape\": [2, 2, 2, 4], \"errors\": {"
               "\"max_absolute\": " << derived_errors.max_absolute
            << ", \"max_relative\": " << derived_errors.max_relative
            << ", \"nan_count\": " << derived_errors.nan_count
-           << ", \"inf_count\": " << derived_errors.inf_count << "}}\n"
+           << ", \"inf_count\": " << derived_errors.inf_count << "}}}]\n"
            << "}\n";
     return output.good();
 }

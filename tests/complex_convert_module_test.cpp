@@ -1,5 +1,6 @@
 #include "rdma_dada/modules/complex_convert/complex_convert_module.h"
 #include "rdma_dada/pipeline/complex32.h"
+#include "numerical_evidence.h"
 
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,7 @@
 namespace {
 
 int failures = 0;
+std::vector<numerical_evidence::CaseEvidence> evidence_cases;
 
 void Expect(bool condition, const std::string& message) {
     if (!condition) {
@@ -180,6 +182,23 @@ void TestAtfpCi8AsymmetricPartialBlock() {
         ExpectNear(output_data[i].real, expected[i][0], "CI8 real value");
         ExpectNear(output_data[i].imag, expected[i][1], "CI8 imaginary value");
     }
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "atfp-ci8-partial-transpose";
+    evidence.input = numerical_evidence::Tensor(
+        "ATFP", "CI8", std::vector<std::uint64_t>{3, 2, 2, 1},
+        sizeof(input_data));
+    evidence.output = numerical_evidence::Tensor(
+        "TFPA", "CF32", std::vector<std::uint64_t>{2, 2, 1, 3},
+        sizeof(output_data));
+    evidence.absolute_tolerance = 1.0e-6;
+    evidence.relative_tolerance = 1.0e-6;
+    for (std::size_t i = 0; i < 12; ++i) {
+        numerical_evidence::AccumulateError(
+            output_data[i].real, expected[i][0], &evidence.errors);
+        numerical_evidence::AccumulateError(
+            output_data[i].imag, expected[i][1], &evidence.errors);
+    }
+    evidence_cases.push_back(evidence);
     Expect(output.size == sizeof(output_data),
            "partial block reports exact converted bytes");
     Expect(output.sequence == 101, "conversion preserves block sequence");
@@ -226,6 +245,28 @@ void TestAtfpCi16AsymmetricConversion() {
                    static_cast<float>(values[2 * src + 1]) * 0.5f,
                    "CI16 transposed imaginary value");
     }
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "atfp-ci16-transpose";
+    evidence.input = numerical_evidence::Tensor(
+        "ATFP", "CI16", std::vector<std::uint64_t>{3, 2, 1, 2},
+        sizeof(values));
+    evidence.output = numerical_evidence::Tensor(
+        "TFPA", "CF32", std::vector<std::uint64_t>{2, 1, 2, 3},
+        sizeof(output_data));
+    evidence.absolute_tolerance = 1.0e-6;
+    evidence.relative_tolerance = 1.0e-6;
+    for (std::size_t dst = 0; dst < 12; ++dst) {
+        const std::size_t src = source_order[dst];
+        numerical_evidence::AccumulateError(
+            output_data[dst].real,
+            static_cast<float>(values[2 * src]) * 0.5f,
+            &evidence.errors);
+        numerical_evidence::AccumulateError(
+            output_data[dst].imag,
+            static_cast<float>(values[2 * src + 1]) * 0.5f,
+            &evidence.errors);
+    }
+    evidence_cases.push_back(evidence);
     Expect(output.size == sizeof(output_data), "CI16 reports exact bytes");
     Expect(output.sequence == 102, "CI16 preserves sequence");
 }
@@ -309,11 +350,24 @@ void TestHeaderValidation() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string result_json;
+    if (argc == 3 && std::string(argv[1]) == "--result-json") {
+        result_json = argv[2];
+    } else if (argc != 1) {
+        std::cerr << "Usage: " << argv[0] << " [--result-json PATH]\n";
+        return 2;
+    }
     TestAtfpCi8AsymmetricPartialBlock();
     TestAtfpCi16AsymmetricConversion();
     TestBlockValidation();
     TestHeaderValidation();
+    if (!result_json.empty() && !numerical_evidence::WriteEvidence(
+            result_json, "complex_convert", "CPU_REFERENCE", evidence_cases,
+            failures == 0)) {
+        std::cerr << "FAIL: cannot write numerical evidence\n";
+        ++failures;
+    }
     if (failures != 0) return 1;
     std::cout << "complex_convert_module_test passed\n";
     return 0;

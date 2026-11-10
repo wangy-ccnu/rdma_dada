@@ -363,6 +363,10 @@ if(BUILD_TESTING)
         rdma_pipeline_core)
     add_executable(beamform_module_test tests/beamform_module_test.cpp)
     target_link_libraries(beamform_module_test PRIVATE rdma_module_beamform)
+    if(USE_CUDA)
+        target_compile_definitions(beamform_module_test PRIVATE
+            RDMA_DADA_TEST_BUILD_WITH_CUDA=1)
+    endif()
     add_executable(complex_convert_module_test
         tests/complex_convert_module_test.cpp)
     target_link_libraries(complex_convert_module_test PRIVATE
@@ -590,6 +594,10 @@ if(BUILD_TESTING)
             NAME task8c_catalog_test
             COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/task8c_catalog_test.py)
+        add_test(
+            NAME module_numerical_suite_test
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/module_numerical_suite_test.py)
         add_test(
             NAME generate_source_manifest_test
             COMMAND ${Python3_EXECUTABLE}

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "repetitions": 3,
+  "tests": [
+    {
+      "ctest_name": "complex_convert_module_test",
+      "module": "complex_convert",
+      "backend": "CPU_REFERENCE"
+    },
+    {
+      "ctest_name": "complex_convert_cuda_test",
+      "module": "complex_convert",
+      "backend": "CUDA"
+    },
+    {
+      "ctest_name": "beamform_module_test",
+      "module": "beamform",
+      "backend": "CPU_REFERENCE"
+    },
+    {
+      "ctest_name": "beamform_cuda_fp32_test",
+      "module": "beamform",
+      "backend": "CUDA"
+    },
+    {
+      "ctest_name": "power_module_test",
+      "module": "power",
+      "backend": "CPU_REFERENCE"
+    },
+    {
+      "ctest_name": "power_cuda_test",
+      "module": "power",
+      "backend": "CUDA"
+    },
+    {
+      "ctest_name": "stokes_module_test",
+      "module": "stokes",
+      "backend": "CPU_REFERENCE"
+    },
+    {
+      "ctest_name": "stokes_cuda_test",
+      "module": "stokes",
+      "backend": "CUDA"
+    },
+    {
+      "ctest_name": "time_integrate_module_test",
+      "module": "time_integrate",
+      "backend": "CPU_REFERENCE"
+    },
+    {
+      "ctest_name": "time_integrate_cuda_test",
+      "module": "time_integrate",
+      "backend": "CUDA"
+    }
+  ]
+}

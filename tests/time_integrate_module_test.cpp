@@ -1,4 +1,5 @@
 #include "rdma_dada/modules/time_integrate/time_integrate_module.h"
+#include "numerical_evidence.h"
 
 #include <cmath>
 #include <cstdint>
@@ -8,6 +9,7 @@
 namespace {
 
 int failures = 0;
+std::vector<numerical_evidence::CaseEvidence> evidence_cases;
 
 void Expect(bool condition, const std::string& message) {
     if (!condition) {
@@ -123,6 +125,21 @@ void TestTfpbMean() {
     for (std::size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
         ExpectNear(output_data[i], expected[i], "known TFPB mean value");
     }
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "tfpb-mean";
+    evidence.input = numerical_evidence::Tensor(
+        "TFPB", "F32", std::vector<std::uint64_t>{4, 1, 1, 2},
+        sizeof(input_data));
+    evidence.output = numerical_evidence::Tensor(
+        "TFPB", "F32", std::vector<std::uint64_t>{2, 1, 1, 2},
+        sizeof(output_data));
+    evidence.absolute_tolerance = 1.0e-6;
+    evidence.relative_tolerance = 1.0e-6;
+    evidence.errors = numerical_evidence::MeasureReal(
+        output_data, expected, sizeof(expected) / sizeof(expected[0]));
+    evidence.integration_operation = "MEAN";
+    evidence.integration_length = 2;
+    evidence_cases.push_back(evidence);
 }
 
 void TestTfbsSumWithUpstreamIntegration() {
@@ -212,6 +229,24 @@ void TestTfbsSumWithUpstreamIntegration() {
     for (std::size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
         ExpectNear(output_data[i], expected[i], "known TFBS sum value");
     }
+    numerical_evidence::CaseEvidence evidence;
+    evidence.case_id = "tfbs-sum";
+    evidence.input = numerical_evidence::Tensor(
+        "TFBS", "F32", std::vector<std::uint64_t>{4, 1, 1, 4},
+        sizeof(input_data));
+    evidence.input.products = std::vector<std::string>{
+        "AA", "BB", "AB_REAL", "AB_IMAG"};
+    evidence.output = numerical_evidence::Tensor(
+        "TFBS", "F32", std::vector<std::uint64_t>{2, 1, 1, 4},
+        sizeof(output_data));
+    evidence.output.products = evidence.input.products;
+    evidence.absolute_tolerance = 1.0e-6;
+    evidence.relative_tolerance = 1.0e-6;
+    evidence.errors = numerical_evidence::MeasureReal(
+        output_data, expected, sizeof(expected) / sizeof(expected[0]));
+    evidence.integration_operation = "SUM";
+    evidence.integration_length = 2;
+    evidence_cases.push_back(evidence);
 }
 
 void TestMultiAxisMeanPreservesFrameLayout() {
@@ -449,7 +484,14 @@ void TestRejectsInvalidBlocks() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string result_json;
+    if (argc == 3 && std::string(argv[1]) == "--result-json") {
+        result_json = argv[2];
+    } else if (argc != 1) {
+        std::cerr << "Usage: " << argv[0] << " [--result-json PATH]\n";
+        return 2;
+    }
     TestTfpbMean();
     TestTfbsSumWithUpstreamIntegration();
     TestMultiAxisMeanPreservesFrameLayout();
@@ -458,6 +500,12 @@ int main() {
     TestRejectsZeroByteRate();
     TestRequiresByteRate();
     TestRejectsInvalidBlocks();
+    if (!result_json.empty() && !numerical_evidence::WriteEvidence(
+            result_json, "time_integrate", "CPU_REFERENCE", evidence_cases,
+            failures == 0)) {
+        std::cerr << "FAIL: cannot write numerical evidence\n";
+        ++failures;
+    }
     if (failures != 0) return 1;
     std::cout << "time_integrate_module_test passed\n";
     return 0;
