@@ -45,6 +45,33 @@ Coordinator reuse is ACK-controlled, so a range held by the writer cannot be
 overwritten. The writer commits strictly increasing ordinal ranges, handles
 circular wrap, and submits only valid bytes for the final partial block.
 
+## Optional direct compute-ring storage
+
+`vdif_unpack_worker` defaults to `--payload-storage window-copy --copy-mode memcpy`.
+For explicit direct placement, pass `--payload-storage direct-compute-ring`.
+Both the resolved plan and actual compute ring must contain 48 blocks; the
+logical 33-block reorder window and configured horizon remain unchanged.
+The coordinator reserves and publishes FIFO blocks only after workers finish;
+workers never publish. Direct mode allocates no private payload window.
+
+Direct mode also accepts `--copy-mode non-temporal` on x86-64 SSE2. Variable
+payloads use an aligned streamed body plus cached edges and worker-local
+store fences; unsupported architectures reject this mode. `memcpy` remains
+the default. `--ready-file` and `--result-json` report copy/storage ownership
+and EOD evidence. Direct errors/signals fail-stop rather than closing pending
+blocks; the invoking owner must reap the worker and perform exact owned-IPC
+cleanup. A signal exit need not publish a result file.
+
+The standalone CPU/PSRDADA runner is
+`scripts/vdif_unpack_direct_integration.py`; use `--help` and explicitly pass
+the worker, compiler, fixture, ABI probe, `dada_db`, `dada_dbdisk`, source and
+output paths from the verified local/server build. It checks both storage
+paths; `--copy-modes memcpy non-temporal --payload-bytes 8 24 64 72 4096 4104`
+adds variable-payload NT coverage. It requires Linux, four allowed CPUs and
+the verified exclusive-create PSRDADA ABI. Cleanup uses creator-bound object
+fingerprints and IDs, never key-only destruction. It imports no multi-server
+controller. The existing Task8C runner is unchanged.
+
 ## Ordering, loss and statistics
 
 Watermark decisions use all configured Stations. One leading Station cannot

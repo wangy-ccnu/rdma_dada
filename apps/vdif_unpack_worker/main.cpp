@@ -1,3 +1,5 @@
+#include "rdma_dada/control/lifecycle_json.h"
+#include "rdma_dada/io/psrdada/direct_compute_ring_store.h"
 #include "rdma_dada/config/resolved_plan_json.h"
 #include "rdma_dada/modules/vdif_unpack/atfp_block_writer.h"
 #include "rdma_dada/modules/vdif_unpack/vdif_atfp_engine.h"
@@ -38,10 +40,19 @@
 namespace {
 
 namespace unpack = rdma_dada::modules::vdif_unpack;
+namespace direct_io = rdma_dada::io::psrdada;
 
 volatile std::sig_atomic_t stop_requested = 0;
+volatile std::sig_atomic_t direct_fail_stop_signals = 0;
 
-void HandleSignal(int) { stop_requested = 1; }
+void HandleSignal(int signal) {
+    // Async-signal-safe fail-stop: no ipcio close/unlock, no C++ unwinding.
+    // The owner records signal termination/UNKNOWN and cleans exact resources.
+    if (direct_fail_stop_signals) _exit(128 + signal);
+    stop_requested = 1;
+}
+
+using rdma_dada::control::PublishLifecycleJson;
 
 bool FitsSizeT(std::uint64_t value) {
     return value <= static_cast<std::uint64_t>(
@@ -184,14 +195,46 @@ private:
     bool block_open_;
 };
 
+class PsrdadaDirectApi : public direct_io::DirectComputeBlockApi {
+public:
+    ipcio_t* block = NULL;
+    std::uint64_t BlockCount() const override {
+        return block ? ipcbuf_get_nbufs(reinterpret_cast<ipcbuf_t*>(block))
+                     : 0U;
+    }
+    std::uint64_t BlockCapacity() const override {
+        return block ? ipcbuf_get_bufsz(reinterpret_cast<ipcbuf_t*>(block))
+                     : 0U;
+    }
+    std::uint8_t* Open(std::uint64_t* token, std::string* error) override {
+        char* data = ipcio_open_block_write(block, token);
+        if (!data && error) *error = "cannot reserve direct compute DADA block";
+        return reinterpret_cast<std::uint8_t*>(data);
+    }
+    bool Close(std::uint64_t bytes, std::string* error) override {
+        if (ipcio_close_block_write(block, bytes) >= 0) return true;
+        if (error) *error = "cannot FIFO-publish direct compute DADA block";
+        return false;
+    }
+};
+
 struct WorkerRuntime {
     WorkerRuntime()
         : log(NULL), output_hdu(NULL), output_locked(false), failed(false),
           input_block_capacity(0), output_block_capacity(0),
           raw_block_sequence(0), output_eod_sent(false), transfers_started(0),
           collect_missing_per_second(false),
-          discard_before_timeline_start(false), groups_per_second(0U) {}
+          timing_diagnostics(false),
+          discard_before_timeline_start(false), groups_per_second(0U),
+          lifecycle_input_eod(false), lifecycle_close_ok(false) {}
 
+    unpack::AtfpPayloadStorage payload_storage =
+        unpack::AtfpPayloadStorage::WindowCopy;
+    unpack::PayloadCopyMode copy_mode = unpack::PayloadCopyMode::Memcpy;
+    PsrdadaDirectApi direct_api;
+    direct_io::DirectComputeRingStore direct_store;
+    const rdma_dada::ResolvedObservationPlan* resolved_plan = NULL;
+    std::string result_path;
     unpack::VdifUnpackConfig config;
     rdma_dada::PipelineConfig pipeline_config;
     rdma_dada::PipelineLayout pipeline_layout;
@@ -211,21 +254,223 @@ struct WorkerRuntime {
     bool output_eod_sent;
     std::uint64_t transfers_started;
     bool collect_missing_per_second;
+    bool timing_diagnostics;
     bool discard_before_timeline_start;
     std::uint64_t groups_per_second;
+    bool lifecycle_input_eod;
+    bool lifecycle_close_ok;
     std::vector<int> thread_cpus;
 };
+
+bool IsDirect(const WorkerRuntime& runtime) {
+    return runtime.payload_storage ==
+           unpack::AtfpPayloadStorage::DirectComputeRing;
+}
+
+std::string PayloadCopyJson(const WorkerRuntime& runtime) {
+    const auto& copy = runtime.engine.statistics().payload_copy;
+    const char* mode = unpack::PayloadCopyModeName(runtime.copy_mode);
+    std::ostringstream out;
+    out << "{\"requested_mode\":\"" << mode << "\",\"effective_mode\":\"" << mode
+        << "\",\"nt_bytes\":" << copy.nt_bytes << ",\"cached_bytes\":" << copy.cached_bytes
+        << ",\"store_fence_count\":" << copy.store_fence_count << '}';
+    return out.str();
+}
+
+std::string StorageStatisticsJson(const WorkerRuntime& runtime, bool exit_failed = false) {
+    const auto& e = runtime.engine.statistics();
+    const auto& d = runtime.direct_store.statistics();
+    std::ostringstream out;
+    out << "{\"payload_storage\":\""
+        << direct_io::PayloadStorageName(runtime.payload_storage)
+        << "\",\"private_payload_bytes\":"
+        << runtime.engine.prepared_window_bytes()
+        << ",\"payload_copy_bytes\":" << e.payload_copy_bytes
+        << ",\"direct_reserved_blocks\":" << e.direct_reserved_blocks
+        << ",\"direct_published_blocks\":" << e.direct_published_blocks
+        << ",\"direct_active_reservations\":" << e.direct_active_reservations
+        << ",\"direct_reservations_high_watermark\":"
+        << e.direct_reservations_high_watermark
+        << ",\"direct_adapter_active_reservations\":" << d.active_reservations
+        << ",\"direct_ownership_uncertain\":"
+        << ((e.direct_ownership_uncertain || d.ownership_uncertain) ? "true"
+                                                                    : "false")
+        << ",\"fail_stop_owner_cleanup_required\":"
+        << (IsDirect(runtime) && (runtime.failed || exit_failed) ? "true" : "false")
+        << ",\"received_records\":" << e.received_records
+        << ",\"accepted_packets\":" << e.accepted_packets
+        << ",\"duplicate_packets\":" << e.duplicate_packets
+        << ",\"late_packets\":" << e.late_packets
+        << ",\"missing_station_packets\":" << e.missing_station_packets
+        << ",\"expected_station_packets\":" << e.expected_station_packets
+        << ",\"emitted_blocks\":" << e.emitted_blocks
+        << ",\"emitted_bytes\":" << e.emitted_bytes
+        << ",\"raw_block_service_samples\":" << e.raw_block_service_samples
+        << ",\"raw_block_service_ns_total\":" << e.raw_block_service_ns_total
+        << ",\"raw_block_service_ns_p50\":" << e.raw_block_service_ns_p50
+        << ",\"raw_block_service_ns_p95\":" << e.raw_block_service_ns_p95
+        << '}';
+    return out.str();
+}
+
+void WriteTimingAggregate(std::ostream& output, const char* name,
+                          const unpack::AtfpTimingAggregate& value) {
+    output << ",\"" << name << "\":{\"samples\":" << value.samples
+           << ",\"total_ns\":" << value.total_ns
+           << ",\"max_ns\":" << value.max_ns << '}';
+}
+
+// One serialization feeds both the compact log and lifecycle result JSON.
+// Read only after the asynchronous writer has joined (Finish or Abort).
+std::string TimingDiagnosticsJson(const WorkerRuntime& runtime) {
+    std::ostringstream output;
+    output << "{\"enabled\":" << (runtime.timing_diagnostics ? "true" : "false");
+    if (runtime.timing_diagnostics && IsDirect(runtime)) {
+        const auto& engine = runtime.engine.statistics();
+        output << ",\"available\":"
+               << (engine.timing_diagnostics_enabled ? "true" : "false");
+        if (engine.timing_diagnostics_enabled) {
+            WriteTimingAggregate(output, "worker_parse", engine.worker_parse);
+            WriteTimingAggregate(output, "worker_copy", engine.worker_copy);
+            WriteTimingAggregate(output, "parse_workers", engine.parse_workers);
+            WriteTimingAggregate(output, "copy_workers", engine.copy_workers);
+            WriteTimingAggregate(output, "prepare_missing",
+                                 engine.prepare_missing);
+            WriteTimingAggregate(output, "direct_reserve",
+                                 runtime.direct_store.statistics().reserve);
+            WriteTimingAggregate(output, "direct_publish",
+                                 runtime.direct_store.statistics().publish);
+            output << ",\"worker_copy_bytes\":" << engine.worker_copy_bytes
+                   << ",\"prepare_missing_zero_bytes\":"
+                   << engine.prepare_missing_zero_bytes << ",\"workers\":[";
+            for (std::size_t i = 0; i < engine.workers.size(); ++i) {
+                if (i) output << ',';
+                const auto& worker = engine.workers[i];
+                output << "{\"cpu\":" << worker.cpu;
+                WriteTimingAggregate(output, "parse", worker.parse);
+                WriteTimingAggregate(output, "copy", worker.copy);
+                output << ",\"copy_bytes\":" << worker.copy_bytes << '}';
+            }
+            output << ']';
+        }
+    } else if (runtime.timing_diagnostics) {
+        const unpack::VdifAtfpStatistics& engine = runtime.engine.statistics();
+        const unpack::AtfpBlockWriterStatistics& writer =
+            runtime.writer.writer_statistics();
+        const bool available = engine.timing_diagnostics_enabled &&
+                               writer.timing_diagnostics_enabled;
+        output << ",\"available\":" << (available ? "true" : "false");
+        if (available) {
+            WriteTimingAggregate(output, "worker_parse", engine.worker_parse);
+            WriteTimingAggregate(output, "worker_copy", engine.worker_copy);
+            WriteTimingAggregate(output, "parse_workers", engine.parse_workers);
+            WriteTimingAggregate(output, "copy_workers", engine.copy_workers);
+            WriteTimingAggregate(output, "prepare_missing", engine.prepare_missing);
+            WriteTimingAggregate(output, "lease_wait", engine.lease_wait);
+            WriteTimingAggregate(output, "writer_copy", writer.copy);
+            WriteTimingAggregate(output, "writer_commit", writer.commit);
+            output << ",\"worker_copy_bytes\":" << engine.worker_copy_bytes
+                   << ",\"prepare_missing_zero_calls\":"
+                   << engine.prepare_missing_zero_calls
+                   << ",\"prepare_missing_zero_bytes\":"
+                   << engine.prepare_missing_zero_bytes
+                   << ",\"writer_copy_bytes\":" << writer.copy_bytes
+                   << ",\"workers\":[";
+            for (std::size_t index = 0; index < engine.workers.size(); ++index) {
+                if (index) output << ',';
+                const unpack::VdifAtfpWorkerTiming& worker = engine.workers[index];
+                output << "{\"index\":" << index << ",\"cpu\":" << worker.cpu;
+                WriteTimingAggregate(output, "parse", worker.parse);
+                WriteTimingAggregate(output, "copy", worker.copy);
+                output << ",\"copy_bytes\":" << worker.copy_bytes << '}';
+            }
+            output << ']';
+        }
+    }
+    output << '}';
+    return output.str();
+}
+
+std::string WorkerResultJson(const WorkerRuntime& runtime, int result) {
+    const auto& resolved_plan = *runtime.resolved_plan;
+    const unpack::VdifAtfpStatistics& statistics = runtime.engine.statistics();
+    std::ostringstream final_result;
+    final_result << "{\"schema_version\":1,\"pid\":" << getpid()
+                 << ",\"config_id\":\"" << resolved_plan.config_id
+                 << "\",\"geometry_id\":\"" << resolved_plan.geometry_id
+                 << "\",\"input_key\":" << resolved_plan.source.raw_key
+                 << ",\"output_key\":" << resolved_plan.source.compute_key
+                 << ",\"ok\":"
+                 << (result == EXIT_SUCCESS && !runtime.failed &&
+                             runtime.lifecycle_close_ok
+                         ? "true"
+                         : "false")
+                 << ",\"payload_storage\":\""
+                 << direct_io::PayloadStorageName(runtime.payload_storage)
+        << "\",\"payload_copy\":" << PayloadCopyJson(runtime)
+                 << ",\"storage\":" << StorageStatisticsJson(runtime, result != EXIT_SUCCESS)
+                 << ",\"expected_groups\":" << resolved_plan.expected_groups
+                 << ",\"emitted_bytes\":" << statistics.emitted_bytes
+                 << ",\"input_eod\":"
+                 << (runtime.lifecycle_input_eod ? "true" : "false")
+                 << ",\"eod\":" << (runtime.output_eod_sent ? "true" : "false")
+                 << ",\"station_ids\":[";
+    for (std::size_t i = 0; i < resolved_plan.source.station_ids.size(); ++i) {
+        if (i) final_result << ',';
+        final_result << resolved_plan.source.station_ids[i];
+    }
+    final_result << "],\"station_accepted_packets\":[";
+    for (std::size_t i = 0; i < statistics.station_accepted_packets.size();
+         ++i) {
+        if (i) final_result << ',';
+        final_result << statistics.station_accepted_packets[i];
+    }
+    final_result << "],\"station_highest_ordinals\":[";
+    for (std::size_t i = 0; i < statistics.station_highest_ordinals.size();
+         ++i) {
+        if (i) final_result << ',';
+        final_result << statistics.station_highest_ordinals[i];
+    }
+    final_result << "],\"timing_diagnostics\":"
+                 << TimingDiagnosticsJson(runtime) << "}\n";
+    return final_result.str();
+}
 
 void SetFailure(WorkerRuntime* runtime, const std::string& message) {
     if (!runtime) return;
     if (!runtime->failed) runtime->error = message;
     runtime->failed = true;
     if (runtime->log) multilog(runtime->log, LOG_ERR, "%s\n", message.c_str());
+    if (IsDirect(*runtime)) {
+        // No safe ipcio discard exists. Preserve reservations and failure
+        // state, publish a snapshot if possible, then avoid every generic
+        // cleanup path.
+        try {
+            std::string cleanup_error;
+            if (runtime->engine.prepared())
+                runtime->engine.AbortDirectTransfer(&cleanup_error);
+            if (!PublishLifecycleJson(runtime->result_path,
+                                      WorkerResultJson(*runtime, EXIT_FAILURE)))
+                std::cerr << "vdif_unpack_worker: fail-stop result publication "
+                             "failed\n";
+        } catch (...) {
+            std::cerr << "vdif_unpack_worker: fail-stop snapshot unavailable; "
+                         "owner cleanup UNKNOWN\n";
+        }
+        std::fflush(NULL);
+        std::_Exit(EXIT_FAILURE);
+    }
 }
 
 bool EndOutputTransfer(WorkerRuntime* runtime) {
     bool ok = true;
     if (!runtime || !runtime->output_locked) return ok;
+    if (IsDirect(*runtime) &&
+        (runtime->failed || !runtime->direct_store.SafeForEod())) {
+        SetFailure(runtime,
+                   "direct output cannot close; exact owner cleanup required");
+        return false;
+    }
     runtime->writer.Abort();
     if (!runtime->sink.Abort()) {
         SetFailure(runtime, "cannot discard open output DADA block");
@@ -254,6 +499,7 @@ bool EmitAtfpBlock(WorkerRuntime* runtime,
 }
 
 bool ConfigureAsyncWriter(WorkerRuntime* runtime, std::string* error) {
+    if (IsDirect(*runtime)) return true;
     const int writer_cpu = runtime->thread_cpus.empty()
                                ? -1
                                : runtime->thread_cpus.back();
@@ -263,7 +509,7 @@ bool ConfigureAsyncWriter(WorkerRuntime* runtime, std::string* error) {
         [runtime](std::uint64_t lease, std::string* release_error) {
             return runtime->engine.ReleasePublishedBlock(lease, release_error);
         },
-        error);
+        error, runtime->timing_diagnostics);
 }
 
 bool ValidateRingCapacities(WorkerRuntime* runtime, ipcio_t* input_data,
@@ -289,6 +535,15 @@ bool ValidateRingCapacities(WorkerRuntime* runtime, ipcio_t* input_data,
         if (error) *error = message.str();
         return false;
     }
+    if (IsDirect(*runtime) &&
+        (runtime->pipeline_config.compute_ring_blocks != 48U ||
+         ipcbuf_get_nbufs(reinterpret_cast<ipcbuf_t*>(
+             runtime->output_hdu->data_block)) != 48U)) {
+        if (error)
+            *error =
+                "direct-compute-ring requires actual 48-block compute ring";
+        return false;
+    }
     return true;
 }
 
@@ -310,11 +565,17 @@ bool WriteReadyFile(const std::string& path,
            << "  \"pid\": " << static_cast<long long>(getpid()) << ",\n"
            << "  \"config_id\": \"" << plan.config_id << "\",\n"
            << "  \"geometry_id\": \"" << plan.geometry_id << "\",\n"
-           << "  \"prepared_unix_ns\": "
-           << ClockNanoseconds(CLOCK_REALTIME) << ",\n"
+           << "  \"input_key\": " << plan.source.raw_key << ",\n"
+           << "  \"output_key\": " << plan.source.compute_key << ",\n"
+           << "  \"payload_storage\": \""
+           << direct_io::PayloadStorageName(runtime.payload_storage) << "\",\n"
+           << "  \"payload_copy\": " << PayloadCopyJson(runtime) << ",\n"
+           << "  \"storage\": " << StorageStatisticsJson(runtime) << ",\n"
+           << "  \"prepared_unix_ns\": " << ClockNanoseconds(CLOCK_REALTIME)
+           << ",\n"
            << "  \"prepare_duration_ns\": " << prepare_duration_ns << ",\n"
-           << "  \"window_bytes\": "
-           << runtime.engine.prepared_window_bytes() << ",\n"
+           << "  \"window_bytes\": " << runtime.engine.prepared_window_bytes()
+           << ",\n"
            << "  \"window_groups\": "
            << runtime.unpack_layout.window_capacity_groups << ",\n"
            << "  \"raw_record_bytes\": "
@@ -354,6 +615,8 @@ int OpenTransfer(dada_client_t* client) {
     runtime->error.clear();
     runtime->raw_block_sequence = 0;
     runtime->output_eod_sent = false;
+    runtime->lifecycle_input_eod = false;
+    runtime->lifecycle_close_ok = false;
 
     try {
         rdma_dada::pipeline::Metadata input_header;
@@ -409,6 +672,7 @@ int OpenTransfer(dada_client_t* client) {
         if (!runtime->engine.BeginTransfer(
                 runtime->timeline, runtime->collect_missing_per_second,
                 runtime->discard_before_timeline_start,
+                runtime->timing_diagnostics,
                 &error)) {
             SetFailure(runtime, "cannot begin VDIF unpack transfer: " + error);
             return -1;
@@ -425,6 +689,11 @@ int OpenTransfer(dada_client_t* client) {
             return -1;
         }
         runtime->output_locked = true;
+        if (IsDirect(*runtime) &&
+            !runtime->direct_store.BeginTransfer(&error)) {
+            SetFailure(runtime, error);
+            return -1;
+        }
         char* header_block =
             ipcbuf_get_next_write(runtime->output_hdu->header_block);
         if (!header_block) {
@@ -506,12 +775,33 @@ int64_t ProcessBlock(dada_client_t* client, void* data,
     return -1;
 }
 
+void EmitMissingPerSecond(const WorkerRuntime& runtime) {
+    if (!runtime.collect_missing_per_second) return;
+    const auto& statistics = runtime.engine.statistics();
+    for (std::size_t second_index = 0;
+         second_index < statistics.missing_station_packets_per_second.size();
+         ++second_index) {
+        multilog(runtime.log, LOG_INFO,
+                 "VDIF missing per second: second_index=%llu "
+                 "vdif_seconds=%llu missing=%llu\n",
+                 static_cast<unsigned long long>(second_index),
+                 static_cast<unsigned long long>(runtime.timeline.start_seconds + second_index),
+                 static_cast<unsigned long long>(statistics.missing_station_packets_per_second[second_index]));
+    }
+}
+
 int CloseTransferBody(dada_client_t* client) {
     WorkerRuntime* runtime =
         static_cast<WorkerRuntime*>(client ? client->context : NULL);
     if (!runtime) return -1;
+    // dada_client_read resets the reader after the close callback. Capture
+    // actual EOD here; a byte-limit callback alone must not claim it.
+    runtime->lifecycle_input_eod =
+        ipcbuf_eod(reinterpret_cast<ipcbuf_t*>(client->data_block)) > 0;
 
     std::string error;
+    if (IsDirect(*runtime) && !runtime->lifecycle_input_eod)
+        SetFailure(runtime, "direct input close without observed EOD");
     if (!runtime->failed) {
         const unpack::VdifAtfpBlockEmitter emitter =
             [runtime](const unpack::AtfpBlockView& view,
@@ -520,9 +810,21 @@ int CloseTransferBody(dada_client_t* client) {
             };
         if (!runtime->engine.FinishAsync(emitter, &error)) {
             SetFailure(runtime, "cannot flush VDIF reorder window: " + error);
-        } else if (!runtime->writer.Finish(&error)) {
+        } else if (!IsDirect(*runtime) && !runtime->writer.Finish(&error)) {
             SetFailure(runtime, "cannot flush final compute block: " + error);
         }
+    }
+
+    if (runtime->failed) runtime->writer.Abort();
+    EmitMissingPerSecond(*runtime);
+    if (IsDirect(*runtime)) {
+        multilog(runtime->log, LOG_INFO, "VDIF unpack storage: %s\n",
+                 StorageStatisticsJson(*runtime).c_str());
+        multilog(runtime->log, LOG_INFO, "VDIF unpack timing diagnostics: %s\n",
+                 TimingDiagnosticsJson(*runtime).c_str());
+        if (!EndOutputTransfer(runtime)) return -1;
+        runtime->lifecycle_close_ok = true;
+        return 0;
     }
 
     const unpack::VdifAtfpStatistics& statistics =
@@ -531,6 +833,8 @@ int CloseTransferBody(dada_client_t* client) {
         runtime->writer.writer_statistics();
     const unpack::AsyncAtfpBlockWriterStatistics& async_statistics =
         runtime->writer.statistics();
+    multilog(runtime->log, LOG_INFO, "VDIF unpack timing diagnostics: %s\n",
+             TimingDiagnosticsJson(*runtime).c_str());
     const double loss_percent =
         statistics.expected_station_packets == 0
             ? 0.0
@@ -641,26 +945,10 @@ int CloseTransferBody(dada_client_t* client) {
                      statistics.station_highest_ordinals[antenna]));
     }
 
-    if (runtime->collect_missing_per_second) {
-        for (std::size_t second_index = 0;
-             second_index <
-                 statistics.missing_station_packets_per_second.size();
-             ++second_index) {
-            multilog(runtime->log, LOG_INFO,
-                     "VDIF missing per second: second_index=%llu "
-                     "vdif_seconds=%llu missing=%llu\n",
-                     static_cast<unsigned long long>(second_index),
-                     static_cast<unsigned long long>(
-                         runtime->timeline.start_seconds + second_index),
-                     static_cast<unsigned long long>(
-                         statistics.missing_station_packets_per_second[
-                             second_index]));
-        }
-    }
-
     if (!EndOutputTransfer(runtime)) return -1;
     if (!runtime->failed) {
         multilog(runtime->log, LOG_INFO, "VDIF unpack transfer completed\n");
+        runtime->lifecycle_close_ok = true;
     }
     return runtime->failed ? -1 : 0;
 }
@@ -684,11 +972,13 @@ int CloseTransfer(dada_client_t* client, std::uint64_t) {
 }
 
 void PrintUsage(const char* program) {
-    std::cerr << "Usage: " << program
-              << " --plan resolved_observation.json"
+    std::cerr << "Usage: " << program << " --plan resolved_observation.json"
+              << " [--payload-storage window-copy|direct-compute-ring]"
+              << " [--copy-mode memcpy|non-temporal]"
               << " [--reorder-horizon-groups GROUPS]"
               << " [--ready-file PATH]"
-              << " [--diagnostics missing-per-second]"
+              << " [--result-json PATH]"
+              << " [--diagnostics missing-per-second] [--diagnostics timing]"
               << " [--pre-timeline-policy discard]"
               << " [--groups-per-second GROUPS]"
               << " [--thread-cpus COORDINATOR,WORKER...,WRITER]\n";
@@ -698,9 +988,16 @@ void PrintUsage(const char* program) {
 
 int main(int argc, char** argv) {
     std::string plan_path;
+    unpack::AtfpPayloadStorage payload_storage =
+        unpack::AtfpPayloadStorage::WindowCopy;
+    bool payload_storage_selected = false;
+    unpack::PayloadCopyMode copy_mode = unpack::PayloadCopyMode::Memcpy;
+    bool copy_mode_selected = false;
     std::string ready_path;
+    std::string result_path;
     std::uint64_t reorder_horizon_groups = 0U;
     bool collect_missing_per_second = false;
+    bool timing_diagnostics = false;
     bool discard_before_timeline_start = false;
     std::uint64_t groups_per_second = 0U;
     std::vector<int> thread_cpus;
@@ -713,23 +1010,32 @@ int main(int argc, char** argv) {
         const std::string value(argv[index + 1]);
         if (option == "--plan" && plan_path.empty()) {
             plan_path = value;
+        } else if (option == "--payload-storage" && !payload_storage_selected &&
+                   direct_io::ParsePayloadStorage(value, &payload_storage)) {
+            payload_storage_selected = true;
+        } else if (option == "--copy-mode" && !copy_mode_selected &&
+                   unpack::ParsePayloadCopyMode(value.c_str(), &copy_mode)) {
+            copy_mode_selected = true;
         } else if (option == "--ready-file" && ready_path.empty() &&
                    !value.empty()) {
             ready_path = value;
+        } else if (option == "--result-json" && result_path.empty() &&
+                   !value.empty()) {
+            result_path = value;
         } else if (option == "--reorder-horizon-groups" &&
                    reorder_horizon_groups == 0U &&
                    ParsePositiveUint64(value.c_str(),
                                        &reorder_horizon_groups)) {
-        } else if (option == "--diagnostics" &&
-                   value == "missing-per-second" &&
+        } else if (option == "--diagnostics" && value == "missing-per-second" &&
                    !collect_missing_per_second) {
             collect_missing_per_second = true;
-        } else if (option == "--pre-timeline-policy" &&
-                   value == "discard" &&
+        } else if (option == "--diagnostics" && value == "timing" &&
+                   !timing_diagnostics) {
+            timing_diagnostics = true;
+        } else if (option == "--pre-timeline-policy" && value == "discard" &&
                    !discard_before_timeline_start) {
             discard_before_timeline_start = true;
-        } else if (option == "--groups-per-second" &&
-                   groups_per_second == 0U &&
+        } else if (option == "--groups-per-second" && groups_per_second == 0U &&
                    ParsePositiveUint64(value.c_str(), &groups_per_second)) {
         } else if (option == "--thread-cpus" && thread_cpus.empty() &&
                    ParseThreadCpus(value, &thread_cpus)) {
@@ -746,6 +1052,16 @@ int main(int argc, char** argv) {
     WorkerRuntime runtime;
     rdma_dada::ResolvedObservationPlan resolved_plan;
     std::string error;
+    if (copy_mode == unpack::PayloadCopyMode::NonTemporal &&
+        payload_storage != unpack::AtfpPayloadStorage::DirectComputeRing) {
+        std::cerr << "vdif_unpack_worker: non-temporal requires direct-compute-ring payload storage\n";
+        return EXIT_FAILURE;
+    }
+    if (!runtime.engine.ConfigureCopyMode(copy_mode, &error)) {
+        std::cerr << "vdif_unpack_worker: " << error << '\n';
+        return EXIT_FAILURE;
+    }
+    runtime.copy_mode = copy_mode;
     if (!rdma_dada::LoadResolvedObservationPlan(
             plan_path, &resolved_plan, &error) ||
         !unpack::BuildVdifUnpackRuntimeFromResolvedPlan(
@@ -757,9 +1073,14 @@ int main(int argc, char** argv) {
     if (reorder_horizon_groups != 0U)
         runtime.config.reorder_horizon_groups = reorder_horizon_groups;
     runtime.collect_missing_per_second = collect_missing_per_second;
+    runtime.timing_diagnostics = timing_diagnostics;
     runtime.discard_before_timeline_start = discard_before_timeline_start;
     runtime.groups_per_second = groups_per_second;
     runtime.thread_cpus = thread_cpus;
+    runtime.payload_storage = payload_storage;
+    runtime.resolved_plan = &resolved_plan;
+    runtime.result_path = result_path;
+    direct_fail_stop_signals = IsDirect(runtime) ? 1 : 0;
 
     std::signal(SIGINT, HandleSignal);
     std::signal(SIGTERM, HandleSignal);
@@ -770,12 +1091,15 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
+    multilog(runtime.log, LOG_INFO, "VDIF unpack payload storage: %s\n",
+             direct_io::PayloadStorageName(runtime.payload_storage));
     dada_hdu_t* input_hdu = dada_hdu_create(runtime.log);
     runtime.output_hdu = dada_hdu_create(runtime.log);
     dada_client_t* client = NULL;
     bool input_connected = false;
     bool output_connected = false;
     bool input_locked = false;
+    std::uint64_t prepare_duration = 0U;
     int result = EXIT_FAILURE;
 
     if (!input_hdu || !runtime.output_hdu) {
@@ -804,6 +1128,15 @@ int main(int argc, char** argv) {
              !runtime.engine.ConfigureThreadCpus(runtime.thread_cpus,
                                                  &error)))
             SetFailure(&runtime, error);
+        if (!runtime.failed && IsDirect(runtime)) {
+            runtime.direct_api.block = runtime.output_hdu->data_block;
+            if (!runtime.direct_store.Configure(
+                    &runtime.direct_api, runtime.output_block_capacity,
+                    runtime.timing_diagnostics, &error) ||
+                !runtime.engine.ConfigureDirectStore(&runtime.direct_store,
+                                                     &error))
+                SetFailure(&runtime, error);
+        }
         if (!runtime.failed && !runtime.engine.Prepare(
                 runtime.config, runtime.pipeline_config,
                 runtime.unpack_layout, &error))
@@ -816,11 +1149,8 @@ int main(int argc, char** argv) {
                            "cannot configure compute block writer: " + error);
         }
         const std::uint64_t prepare_end = ClockNanoseconds(CLOCK_MONOTONIC_RAW);
-        const std::uint64_t prepare_duration =
+        prepare_duration =
             prepare_end >= prepare_start ? prepare_end - prepare_start : 0U;
-        if (!runtime.failed && !WriteReadyFile(
-                ready_path, resolved_plan, runtime, prepare_duration, &error))
-            SetFailure(&runtime, error);
         if (!runtime.failed && !LockHduRead(input_hdu))
             SetFailure(&runtime, "cannot lock input DADA ring for reading");
         else if (!runtime.failed)
@@ -844,8 +1174,12 @@ int main(int argc, char** argv) {
             client->header_transfer = 0;
             client->quiet = 1;
 
+            if (!WriteReadyFile(ready_path, resolved_plan, runtime,
+                                prepare_duration, &error))
+                SetFailure(&runtime, error);
+
             bool keep_running = true;
-            while (keep_running && !stop_requested) {
+            while (keep_running && !stop_requested && !runtime.failed) {
                 runtime.failed = false;
                 runtime.error.clear();
                 if (dada_client_read(client) < 0 || runtime.failed) {
@@ -890,5 +1224,9 @@ int main(int argc, char** argv) {
     if (runtime.output_hdu) dada_hdu_destroy(runtime.output_hdu);
     if (input_hdu) dada_hdu_destroy(input_hdu);
     multilog_close(runtime.log);
+    if (!PublishLifecycleJson(result_path, WorkerResultJson(runtime, result))) {
+        std::cerr << "vdif_unpack_worker: cannot publish lifecycle result file\n";
+        return EXIT_FAILURE;
+    }
     return result;
 }

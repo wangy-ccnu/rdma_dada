@@ -28,6 +28,16 @@ bool Fail(const std::string& message, std::string* error) {
     return false;
 }
 
+void RecordTiming(AtfpTimingAggregate* aggregate,
+                  std::chrono::steady_clock::time_point begin) {
+    const std::uint64_t ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - begin).count());
+    ++aggregate->samples;
+    aggregate->total_ns += ns;
+    aggregate->max_ns = std::max(aggregate->max_ns, ns);
+}
+
 bool CheckedMultiply(std::uint64_t left, std::uint64_t right,
                      std::uint64_t* result) {
     if (!result ||
@@ -69,6 +79,14 @@ struct VdifAtfpUnpackEngine::Impl {
     FixedLatencyHistogram raw_block_arrival_latency;
     std::chrono::steady_clock::time_point previous_raw_block_entry;
     bool has_previous_raw_block_entry;
+    AtfpDirectBlockStore* direct_store;
+    PayloadCopyMode copy_mode = PayloadCopyMode::Memcpy;
+    std::vector<PayloadCopyStatistics> worker_copy_statistics;
+    std::vector<AtfpDirectBlockLease> direct_leases;
+    std::vector<std::uint64_t> physical_generations;
+    std::uint64_t next_reserve_sequence;
+    bool direct_failed;
+    bool direct_aborted;
     std::vector<std::uint8_t> payload_window;
     std::vector<std::uint8_t> station_seen;
     std::vector<GroupSlot> slots;
@@ -78,6 +96,11 @@ struct VdifAtfpUnpackEngine::Impl {
     std::vector<ParsedRecordDescriptor> parsed_records;
     std::vector<int> thread_cpus;
     std::vector<std::thread> workers;
+    struct WorkerTiming {
+        AtfpTimingAggregate elapsed;
+        std::uint64_t copy_bytes;
+    };
+    std::vector<WorkerTiming> worker_timing;
     std::size_t worker_count;
     std::mutex worker_mutex;
     std::condition_variable worker_start;
@@ -89,6 +112,7 @@ struct VdifAtfpUnpackEngine::Impl {
     bool worker_affinity_failed;
     const std::uint8_t* worker_raw_data;
     std::uint64_t worker_record_count;
+    std::uint64_t worker_first_record;
     std::mutex lease_mutex;
     std::condition_variable lease_released;
     std::vector<std::uint64_t> slot_leases;
@@ -107,7 +131,9 @@ struct VdifAtfpUnpackEngine::Impl {
     Impl()
         : statistics(), raw_block_service_latency(10000U, 10000U),
           raw_block_arrival_latency(10000U, 10000U),
-          has_previous_raw_block_entry(false), groups_per_compute_block(0),
+          has_previous_raw_block_entry(false), direct_store(NULL),
+          next_reserve_sequence(0U), direct_failed(false), direct_aborted(false),
+          groups_per_compute_block(0),
           reorder_horizon_groups(0), next_emit_ordinal(0),
           raw_block_bytes(0), last_raw_block_sequence(0),
           has_raw_block_sequence(false), prepared(false), configured(false),
@@ -115,7 +141,7 @@ struct VdifAtfpUnpackEngine::Impl {
           worker_count(0U), worker_phase(kWorkerIdle), worker_generation(0U),
           workers_completed(0U), workers_ready(0U),
           worker_affinity_failed(false), worker_raw_data(NULL),
-          worker_record_count(0U), next_lease_id(1U) {}
+          worker_record_count(0U), worker_first_record(0U), next_lease_id(1U) {}
 
     void UpdateRawBlockTimingStatistics() {
         statistics.raw_block_service_samples =
@@ -140,6 +166,27 @@ struct VdifAtfpUnpackEngine::Impl {
             raw_block_arrival_latency.QuantileNs(0.95);
         statistics.timing_quantization_ns =
             raw_block_service_latency.quantization_ns();
+    }
+
+    // Called only at a coordinator-owned quiescent snapshot boundary, after
+    // RunWorkers has completed. Also preserves partial evidence on failure.
+    void UpdateWorkerTimingStatistics() {
+        if (!statistics.timing_diagnostics_enabled) return;
+        statistics.worker_parse = AtfpTimingAggregate();
+        statistics.worker_copy = AtfpTimingAggregate();
+        statistics.worker_copy_bytes = 0U;
+        for (std::size_t index = 0; index < statistics.workers.size(); ++index) {
+            const VdifAtfpWorkerTiming& worker = statistics.workers[index];
+            statistics.worker_parse.samples += worker.parse.samples;
+            statistics.worker_parse.total_ns += worker.parse.total_ns;
+            statistics.worker_parse.max_ns = std::max(
+                statistics.worker_parse.max_ns, worker.parse.max_ns);
+            statistics.worker_copy.samples += worker.copy.samples;
+            statistics.worker_copy.total_ns += worker.copy.total_ns;
+            statistics.worker_copy.max_ns = std::max(
+                statistics.worker_copy.max_ns, worker.copy.max_ns);
+            statistics.worker_copy_bytes += worker.copy_bytes;
+        }
     }
 
     ~Impl() { StopWorkers(); }
@@ -172,6 +219,7 @@ struct VdifAtfpUnpackEngine::Impl {
             WorkerPhase phase = kWorkerIdle;
             const std::uint8_t* data = NULL;
             std::uint64_t record_count = 0U;
+            std::uint64_t first_record = 0U;
             {
                 std::unique_lock<std::mutex> lock(worker_mutex);
                 worker_start.wait(lock, [this, &observed_generation] {
@@ -181,14 +229,26 @@ struct VdifAtfpUnpackEngine::Impl {
                 phase = worker_phase;
                 data = worker_raw_data;
                 record_count = worker_record_count;
+                first_record = worker_first_record;
             }
             if (phase == kWorkerStop) break;
             const std::uint64_t first =
-                record_count * worker_index / worker_count;
+                first_record + record_count * worker_index / worker_count;
             const std::uint64_t last =
-                record_count * (worker_index + 1U) / worker_count;
-            if (phase == kWorkerParse) ParseRange(data, first, last);
-            if (phase == kWorkerCopy) CopyRange(data, first, last);
+                first_record + record_count * (worker_index + 1U) / worker_count;
+            if (statistics.timing_diagnostics_enabled && first != last) {
+                WorkerTiming& timing = worker_timing[worker_index];
+                timing = WorkerTiming();
+                const std::chrono::steady_clock::time_point begin =
+                    std::chrono::steady_clock::now();
+                if (phase == kWorkerParse) ParseRange(data, first, last);
+                if (phase == kWorkerCopy)
+                    timing.copy_bytes = CopyRange<true>(data, first, last, worker_index);
+                RecordTiming(&timing.elapsed, begin);
+            } else {
+                if (phase == kWorkerParse) ParseRange(data, first, last);
+                if (phase == kWorkerCopy) CopyRange<false>(data, first, last, worker_index);
+            }
             {
                 std::lock_guard<std::mutex> lock(worker_mutex);
                 ++workers_completed;
@@ -233,12 +293,17 @@ struct VdifAtfpUnpackEngine::Impl {
     }
 
     void RunWorkers(WorkerPhase phase, const std::uint8_t* data,
-                    std::uint64_t record_count) {
+                    std::uint64_t record_count, std::uint64_t first_record = 0U) {
+        if (record_count == 0U) return;
+        std::chrono::steady_clock::time_point begin;
+        if (statistics.timing_diagnostics_enabled)
+            begin = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(worker_mutex);
             worker_phase = phase;
             worker_raw_data = data;
             worker_record_count = record_count;
+            worker_first_record = first_record;
             workers_completed = 0U;
             ++worker_generation;
         }
@@ -247,10 +312,55 @@ struct VdifAtfpUnpackEngine::Impl {
         worker_done.wait(lock, [this] {
             return workers_completed == worker_count;
         });
+        if (statistics.timing_diagnostics_enabled) {
+            RecordTiming(phase == kWorkerParse ? &statistics.parse_workers
+                                               : &statistics.copy_workers,
+                         begin);
+            // Workers are behind the completion barrier; no shared hot-loop
+            // counters or additional synchronization are needed.
+            for (std::size_t index = 0; index < worker_count; ++index) {
+                if (record_count * index / worker_count ==
+                    record_count * (index + 1U) / worker_count) continue;
+                const WorkerTiming& timing = worker_timing[index];
+                VdifAtfpWorkerTiming& worker = statistics.workers[index];
+                AtfpTimingAggregate& aggregate = phase == kWorkerParse
+                    ? worker.parse : worker.copy;
+                aggregate.samples += timing.elapsed.samples;
+                aggregate.total_ns += timing.elapsed.total_ns;
+                aggregate.max_ns = std::max(aggregate.max_ns,
+                                            timing.elapsed.max_ns);
+                if (phase == kWorkerCopy)
+                    worker.copy_bytes += timing.copy_bytes;
+            }
+        }
+        // Preserve the coordinator phase timer's completion-barrier boundary.
+        // Aggregate truth counters once, never from statistics() snapshots.
+        if (phase == kWorkerCopy) {
+            for (const auto& copy : worker_copy_statistics) {
+                statistics.payload_copy.nt_bytes += copy.nt_bytes;
+                statistics.payload_copy.cached_bytes += copy.cached_bytes;
+                statistics.payload_copy.store_fence_count += copy.store_fence_count;
+            }
+        }
     }
 
     void WaitSlotWritable(std::uint64_t slot) {
+        // Direct reservations publish synchronously on this coordinator; they
+        // never create asynchronous private-window leases.
+        if (direct_store) return;
         std::unique_lock<std::mutex> lock(lease_mutex);
+        if (statistics.timing_diagnostics_enabled &&
+            slot_leases[static_cast<std::size_t>(slot)] != 0U) {
+            // Start after mutex acquisition, and only if the lease actually
+            // blocks. Includes condition-variable wake/reacquire latency.
+            const std::chrono::steady_clock::time_point begin =
+                std::chrono::steady_clock::now();
+            lease_released.wait(lock, [this, slot] {
+                return slot_leases[static_cast<std::size_t>(slot)] == 0U;
+            });
+            RecordTiming(&statistics.lease_wait, begin);
+            return;
+        }
         lease_released.wait(lock, [this, slot] {
             return slot_leases[static_cast<std::size_t>(slot)] == 0U;
         });
@@ -311,18 +421,25 @@ struct VdifAtfpUnpackEngine::Impl {
         }
     }
 
-    void CopyRange(const std::uint8_t* data, std::uint64_t first,
-                   std::uint64_t last) {
+    template<bool Timing>
+    std::uint64_t CopyRange(const std::uint8_t* data, std::uint64_t first,
+                           std::uint64_t last, std::size_t worker_index) {
+        std::uint64_t bytes = 0U;
+        PayloadCopyBatch batch(copy_mode);
         for (std::uint64_t index = first; index < last; ++index) {
             const ParsedRecordDescriptor& parsed =
                 parsed_records[static_cast<std::size_t>(index)];
             if ((parsed.flags & kAccepted) == 0U) continue;
             const std::uint8_t* record =
                 data + parsed.record_index * layout.raw_record_bytes;
-            std::memcpy(Payload(SlotIndex(parsed.ordinal), parsed.antenna),
+            batch.Copy(Payload(parsed.ordinal, parsed.antenna),
                         record + pipeline.packet_header_bytes,
                         static_cast<std::size_t>(pipeline.packet_payload_bytes));
+            if (Timing) bytes += pipeline.packet_payload_bytes;
         }
+        batch.Finish();
+        worker_copy_statistics[worker_index] = batch.statistics();
+        return bytes;
     }
 
     std::uint64_t SlotIndex(std::uint64_t ordinal) const {
@@ -334,12 +451,79 @@ struct VdifAtfpUnpackEngine::Impl {
             slot * pipeline.nant + antenna)];
     }
 
-    std::uint8_t* Payload(std::uint64_t slot, std::uint32_t antenna) {
-        const std::uint64_t element =
-            static_cast<std::uint64_t>(antenna) *
-                layout.window_capacity_groups + slot;
-        return payload_window.data() + static_cast<std::size_t>(
-            element * pipeline.packet_payload_bytes);
+    std::uint64_t ValidGroups(std::uint64_t sequence) const {
+        return std::min(
+            groups_per_compute_block,
+            timeline.expected_groups - sequence * groups_per_compute_block);
+    }
+
+    bool ReserveThrough(std::uint64_t ordinal, std::string* error) {
+        if (!direct_store) return true;
+        const std::uint64_t sequence = ordinal / groups_per_compute_block;
+        while (next_reserve_sequence <= sequence) {
+            AtfpDirectBlockLease& destination =
+                direct_leases[static_cast<std::size_t>(next_reserve_sequence %
+                                                       direct_leases.size())];
+            if (destination.data)
+                return Fail(
+                    "direct reservation would overwrite live logical block",
+                    error);
+            AtfpDirectBlockLease lease = {};
+            const std::uint64_t bytes =
+                ValidGroups(next_reserve_sequence) * layout.group_bytes;
+            // Reserve need not be exception/failure atomic: it may already
+            // own a physical block without returning a usable lease. Keep
+            // that uncertainty visible across false returns and exceptions.
+            statistics.direct_ownership_uncertain = true;
+            if (!direct_store->Reserve(next_reserve_sequence, bytes, &lease,
+                                       error))
+                return false;
+            // Count acquired ownership even if the adapter returns an invalid
+            // identity: only explicit Abort can reconcile it after failure.
+            ++statistics.direct_reserved_blocks;
+            ++statistics.direct_active_reservations;
+            statistics.direct_reservations_high_watermark =
+                std::max(statistics.direct_reservations_high_watermark,
+                         statistics.direct_active_reservations);
+            if (!lease.data || lease.capacity != layout.compute_block_bytes ||
+                lease.block_sequence != next_reserve_sequence ||
+                lease.token >= physical_generations.size() ||
+                lease.generation == 0U ||
+                lease.generation <= physical_generations[lease.token]) {
+                return Fail("invalid or stale direct block lease", error);
+            }
+            for (std::size_t index = 0; index < direct_leases.size(); ++index) {
+                if (direct_leases[index].data &&
+                    direct_leases[index].token == lease.token)
+                    return Fail("direct physical token is already reserved",
+                                error);
+            }
+            physical_generations[lease.token] = lease.generation;
+            destination = lease;
+            ++next_reserve_sequence;
+            statistics.direct_ownership_uncertain = false;
+        }
+        return true;
+    }
+
+    std::uint8_t* Payload(std::uint64_t ordinal, std::uint32_t antenna) {
+        if (direct_store) {
+            const std::uint64_t sequence = ordinal / groups_per_compute_block;
+            const AtfpDirectBlockLease& lease =
+                direct_leases[static_cast<std::size_t>(sequence %
+                                                       direct_leases.size())];
+            // Reserved and generation-checked by the coordinator before the
+            // worker barrier; no lock, tree lookup or allocation per packet.
+            return lease.data + (antenna * ValidGroups(sequence) +
+                                 ordinal % groups_per_compute_block) *
+                                    pipeline.packet_payload_bytes;
+        }
+        const std::uint64_t element = static_cast<std::uint64_t>(antenna) *
+                                          layout.window_capacity_groups +
+                                      SlotIndex(ordinal);
+        return payload_window.data() +
+               static_cast<std::size_t>(element *
+                                        pipeline.packet_payload_bytes);
     }
 
     const GroupSlot* ActiveSlot(std::uint64_t ordinal) const {
@@ -382,6 +566,9 @@ struct VdifAtfpUnpackEngine::Impl {
     }
 
     void PrepareMissing(std::uint64_t first, std::uint64_t count) {
+        std::chrono::steady_clock::time_point begin;
+        if (statistics.timing_diagnostics_enabled)
+            begin = std::chrono::steady_clock::now();
         for (std::uint64_t offset = 0; offset < count; ++offset) {
             const std::uint64_t ordinal = first + offset;
             const std::uint64_t slot_index = SlotIndex(ordinal);
@@ -390,12 +577,19 @@ struct VdifAtfpUnpackEngine::Impl {
                  ++antenna) {
                 const bool present = active && *Seen(slot_index, antenna) != 0U;
                 if (!present) {
-                    std::memset(Payload(slot_index, antenna), 0,
+                    std::memset(Payload(ordinal, antenna), 0,
                     static_cast<std::size_t>(
                                     pipeline.packet_payload_bytes));
+                    if (statistics.timing_diagnostics_enabled) {
+                        ++statistics.prepare_missing_zero_calls;
+                        statistics.prepare_missing_zero_bytes +=
+                            pipeline.packet_payload_bytes;
+                    }
                 }
             }
         }
+        if (statistics.timing_diagnostics_enabled)
+            RecordTiming(&statistics.prepare_missing, begin);
     }
 
     bool CountPublishedGroups(std::uint64_t first, std::uint64_t count,
@@ -441,31 +635,49 @@ struct VdifAtfpUnpackEngine::Impl {
             count > timeline.expected_groups - next_emit_ordinal) {
             return Fail("invalid ATFP publication range", error);
         }
+        if (!ReserveThrough(next_emit_ordinal, error)) return false;
         WaitRangeWritable(next_emit_ordinal, count);
         PrepareMissing(next_emit_ordinal, count);
-        const std::uint64_t lease_id = next_lease_id++;
-        {
-            std::lock_guard<std::mutex> lock(lease_mutex);
-            for (std::uint64_t offset = 0; offset < count; ++offset)
-                slot_leases[static_cast<std::size_t>(
-                    SlotIndex(next_emit_ordinal + offset))] = lease_id;
+        if (direct_store) {
+            const std::uint64_t sequence =
+                next_emit_ordinal / groups_per_compute_block;
+            AtfpDirectBlockLease& lease =
+                direct_leases[static_cast<std::size_t>(sequence %
+                                                       direct_leases.size())];
+            if (lease.block_sequence != sequence || !lease.data ||
+                lease.generation != physical_generations[lease.token])
+                return Fail("direct publication has no current lease", error);
+            if (!direct_store->Publish(lease, count * layout.group_bytes,
+                                       error))
+                return false;
+            lease = AtfpDirectBlockLease();
+            ++statistics.direct_published_blocks;
+            --statistics.direct_active_reservations;
+        } else {
+            const std::uint64_t lease_id = next_lease_id++;
+            {
+                std::lock_guard<std::mutex> lock(lease_mutex);
+                for (std::uint64_t offset = 0; offset < count; ++offset)
+                    slot_leases[static_cast<std::size_t>(
+                        SlotIndex(next_emit_ordinal + offset))] = lease_id;
+            }
+            AtfpBlockView view = {};
+            view.window_data = payload_window.data();
+            view.window_capacity_groups = layout.window_capacity_groups;
+            view.first_group_ordinal = next_emit_ordinal;
+            view.first_slot = SlotIndex(next_emit_ordinal);
+            view.group_count = count;
+            view.nant = pipeline.nant;
+            view.packet_payload_bytes = pipeline.packet_payload_bytes;
+            view.lease_id = lease_id;
+            if (!emit(view, error)) {
+                std::string ignored;
+                ReleaseLease(lease_id, &ignored);
+                return false;
+            }
         }
-        AtfpBlockView view = {};
-        view.window_data = payload_window.data();
-        view.window_capacity_groups = layout.window_capacity_groups;
-        view.first_group_ordinal = next_emit_ordinal;
-        view.first_slot = SlotIndex(next_emit_ordinal);
-        view.group_count = count;
-        view.nant = pipeline.nant;
-        view.packet_payload_bytes = pipeline.packet_payload_bytes;
-        view.lease_id = lease_id;
-        if (!emit(view, error)) {
-            std::string ignored;
-            ReleaseLease(lease_id, &ignored);
+        if (!CountPublishedGroups(next_emit_ordinal, count, error))
             return false;
-        }
-
-        if (!CountPublishedGroups(next_emit_ordinal, count, error)) return false;
         std::uint64_t emitted_bytes = 0;
         if (!CheckedMultiply(count, layout.group_bytes, &emitted_bytes))
             return Fail("emitted ATFP byte count overflows", error);
@@ -473,7 +685,8 @@ struct VdifAtfpUnpackEngine::Impl {
         ++statistics.emitted_blocks;
         for (std::uint64_t offset = 0; offset < count; ++offset) {
             const std::uint64_t ordinal = next_emit_ordinal + offset;
-            GroupSlot& slot = slots[static_cast<std::size_t>(SlotIndex(ordinal))];
+            GroupSlot& slot =
+                slots[static_cast<std::size_t>(SlotIndex(ordinal))];
             if (slot.active && slot.owned_ordinal == ordinal) {
                 slot.active = false;
                 slot.seen_count = 0;
@@ -538,6 +751,67 @@ struct VdifAtfpUnpackEngine::Impl {
 VdifAtfpUnpackEngine::VdifAtfpUnpackEngine() : impl_(new Impl) {}
 VdifAtfpUnpackEngine::~VdifAtfpUnpackEngine() {}
 
+bool VdifAtfpUnpackEngine::ConfigureDirectStore(AtfpDirectBlockStore* store,
+                                                std::string* error) {
+    if (impl_->prepared || !store)
+        return Fail("non-null direct store must be selected before Prepare",
+                    error);
+    impl_->direct_store = store;
+    return true;
+}
+
+bool VdifAtfpUnpackEngine::ConfigureCopyMode(PayloadCopyMode mode, std::string* error) {
+    if (impl_->prepared) return Fail("copy mode must be selected before Prepare", error);
+    if (!PayloadCopyModeSupported(mode))
+        return Fail("non-temporal payload copy requires x86-64 SSE2", error);
+    impl_->copy_mode = mode;
+    impl_->statistics.copy_mode = mode;
+    return true;
+}
+
+bool VdifAtfpUnpackEngine::AbortDirectTransfer(std::string* error) {
+    if (!impl_->direct_store) return Fail("engine has no direct store", error);
+    impl_->direct_failed = true;
+    if (impl_->direct_aborted) return true;
+    // A failed/throwing cleanup can itself have partial external effects.
+    // Neither zero known leases nor failure status proves resources are gone.
+    impl_->statistics.direct_ownership_uncertain = true;
+    if (!impl_->direct_store->Abort(error)) return false;
+    impl_->direct_aborted = true;
+    std::fill(impl_->direct_leases.begin(), impl_->direct_leases.end(),
+              AtfpDirectBlockLease());
+    impl_->statistics.direct_active_reservations = 0U;
+    impl_->statistics.direct_ownership_uncertain = false;
+    return true;
+}
+
+bool VdifAtfpUnpackEngine::ConsumeRawBlockAsync(
+    const std::uint8_t* data, std::uint64_t size,
+    std::uint64_t raw_block_sequence, const VdifAtfpBlockEmitter& emit,
+    std::string* error) {
+    try {
+        const bool ok = ConsumeRawBlockAsyncImpl(data, size, raw_block_sequence,
+                                                 emit, error);
+        if (!ok && impl_->direct_store) impl_->direct_failed = true;
+        return ok;
+    } catch (...) {
+        if (impl_->direct_store) impl_->direct_failed = true;
+        throw;
+    }
+}
+
+bool VdifAtfpUnpackEngine::FinishAsync(const VdifAtfpBlockEmitter& emit,
+                                       std::string* error) {
+    try {
+        const bool ok = FinishAsyncImpl(emit, error);
+        if (!ok && impl_->direct_store) impl_->direct_failed = true;
+        return ok;
+    } catch (...) {
+        if (impl_->direct_store) impl_->direct_failed = true;
+        throw;
+    }
+}
+
 bool VdifAtfpUnpackEngine::ConfigureThreadCpus(
     const std::vector<int>& cpus, std::string* error) {
     if (impl_->prepared)
@@ -557,6 +831,11 @@ bool VdifAtfpUnpackEngine::Prepare(const VdifUnpackConfig& config,
                                    const PipelineConfig& pipeline,
                                    const VdifUnpackLayout& layout,
                                    std::string* error) {
+    if (impl_->copy_mode == PayloadCopyMode::NonTemporal && !impl_->direct_store)
+        return Fail("non-temporal requires direct-compute-ring payload storage", error);
+    if (impl_->direct_store && (impl_->direct_failed ||
+        impl_->statistics.direct_active_reservations != 0U))
+        return Fail("direct engine requires owner cleanup and replacement", error);
     PipelineLayout pipeline_layout = {};
     if (!ComputePipelineLayout(pipeline, &pipeline_layout, error)) return false;
     if (config.window_blocks < 2U)
@@ -621,7 +900,18 @@ bool VdifAtfpUnpackEngine::Prepare(const VdifUnpackConfig& config,
     next->geometry.component_bits =
         static_cast<std::uint8_t>(pipeline.packet_nbit / 2U);
     next->geometry.payload_bytes = pipeline.packet_payload_bytes;
-    next->payload_window.resize(static_cast<std::size_t>(layout.window_bytes));
+    next->direct_store = impl_->direct_store;
+    next->copy_mode = impl_->copy_mode;
+    next->statistics.copy_mode = impl_->copy_mode;
+    if (next->direct_store) {
+        if (pipeline.compute_ring_blocks <= config.window_blocks ||
+            pipeline.compute_ring_blocks > std::numeric_limits<std::size_t>::max())
+            return Fail("direct storage requires more physical blocks than logical window blocks", error);
+        next->direct_leases.resize(config.window_blocks);
+        next->physical_generations.resize(static_cast<std::size_t>(pipeline.compute_ring_blocks));
+    } else {
+        next->payload_window.resize(static_cast<std::size_t>(layout.window_bytes));
+    }
     next->station_seen.resize(static_cast<std::size_t>(
         layout.window_capacity_groups * pipeline.nant));
     next->slots.resize(static_cast<std::size_t>(layout.window_capacity_groups));
@@ -671,8 +961,18 @@ bool VdifAtfpUnpackEngine::BeginTransfer(
 bool VdifAtfpUnpackEngine::BeginTransfer(
     const VdifTimeline& timeline, bool collect_missing_per_second,
     bool discard_before_timeline_start, std::string* error) {
+    return BeginTransfer(timeline, collect_missing_per_second,
+                         discard_before_timeline_start, false, error);
+}
+
+bool VdifAtfpUnpackEngine::BeginTransfer(
+    const VdifTimeline& timeline, bool collect_missing_per_second,
+    bool discard_before_timeline_start, bool timing_diagnostics,
+    std::string* error) {
     if (!impl_->prepared)
         return Fail("ATFP engine static resources are not prepared", error);
+    if (impl_->direct_store && impl_->direct_failed)
+        return Fail("failed direct transfer cannot restart before owner cleanup", error);
     if (impl_->configured && !impl_->finished)
         return Fail("ATFP engine transfer is already active", error);
     if (timeline.group_period_ps == 0U || timeline.start_frame != 0U ||
@@ -688,6 +988,21 @@ bool VdifAtfpUnpackEngine::BeginTransfer(
     }
     impl_->timeline = timeline;
     impl_->statistics = VdifAtfpStatistics();
+    impl_->statistics.copy_mode = impl_->copy_mode;
+    impl_->worker_copy_statistics.assign(impl_->worker_count, PayloadCopyStatistics());
+    impl_->statistics.payload_storage = impl_->direct_store
+        ? AtfpPayloadStorage::DirectComputeRing : AtfpPayloadStorage::WindowCopy;
+    impl_->statistics.private_payload_bytes = impl_->payload_window.size();
+    impl_->next_reserve_sequence = 0U;
+    impl_->statistics.timing_diagnostics_enabled = timing_diagnostics;
+    if (timing_diagnostics) {
+        impl_->worker_timing.assign(impl_->worker_count, Impl::WorkerTiming());
+        impl_->statistics.workers.assign(impl_->worker_count,
+                                         VdifAtfpWorkerTiming());
+        for (std::size_t index = 0; index < impl_->worker_count; ++index)
+            impl_->statistics.workers[index].cpu = impl_->thread_cpus.empty()
+                ? -1 : impl_->thread_cpus[index + 1U];
+    }
     impl_->raw_block_service_latency.Reset();
     impl_->raw_block_arrival_latency.Reset();
     impl_->has_previous_raw_block_entry = false;
@@ -757,14 +1072,16 @@ bool VdifAtfpUnpackEngine::ConsumeRawBlock(
                                 error);
 }
 
-bool VdifAtfpUnpackEngine::ConsumeRawBlockAsync(
+bool VdifAtfpUnpackEngine::ConsumeRawBlockAsyncImpl(
     const std::uint8_t* data, std::uint64_t size,
     std::uint64_t raw_block_sequence, const VdifAtfpBlockEmitter& emit,
     std::string* error) {
     if (!impl_->configured || impl_->finished)
         return Fail("ATFP engine is not configured for an active transfer",
                     error);
-    if (!emit) return Fail("ATFP block emitter is empty", error);
+    if (!impl_->direct_store && !emit) return Fail("ATFP block emitter is empty", error);
+    if (impl_->direct_store && impl_->direct_failed)
+        return Fail("direct transfer has failed", error);
     if (!data && size != 0U) return Fail("raw block data pointer is null", error);
     if (size == 0U) return Fail("raw block must contain at least one record", error);
     if (size > impl_->raw_block_bytes)
@@ -865,6 +1182,7 @@ bool VdifAtfpUnpackEngine::ConsumeRawBlockAsync(
             *bounds.second - *bounds.first);
     }
 
+    std::uint64_t copy_first_record = 0U;
     for (std::uint64_t index = 0; index < record_count; ++index) {
         ParsedRecordDescriptor& parsed =
             impl_->parsed_records[static_cast<std::size_t>(index)];
@@ -879,12 +1197,21 @@ bool VdifAtfpUnpackEngine::ConsumeRawBlockAsync(
             ++impl_->statistics.station_late_packets[parsed.antenna];
             continue;
         }
+        // EnsureFits may publish/recycle a range. Materialize all previously
+        // accepted descriptors first; bitmap presence alone is not completion.
+        if (parsed.ordinal - impl_->next_emit_ordinal >=
+            impl_->layout.window_capacity_groups) {
+            impl_->RunWorkers(Impl::kWorkerCopy, data,
+                              index - copy_first_record, copy_first_record);
+            copy_first_record = index;
+        }
         if (!impl_->EnsureFits(parsed.ordinal, emit, error)) return false;
         if ((parsed.flags & Impl::kInvalidData) != 0U) {
             ++impl_->statistics.invalid_data_packets;
             continue;
         }
 
+        if (!impl_->ReserveThrough(parsed.ordinal, error)) return false;
         const std::uint64_t slot_index = impl_->SlotIndex(parsed.ordinal);
         impl_->WaitSlotWritable(slot_index);
         Impl::GroupSlot& slot =
@@ -914,7 +1241,8 @@ bool VdifAtfpUnpackEngine::ConsumeRawBlockAsync(
         impl_->statistics.payload_copy_bytes +=
             impl_->pipeline.packet_payload_bytes;
     }
-    impl_->RunWorkers(Impl::kWorkerCopy, data, record_count);
+    impl_->RunWorkers(Impl::kWorkerCopy, data,
+                      record_count - copy_first_record, copy_first_record);
     if (!impl_->EmitReadyFullBlocks(emit, error)) return false;
     const std::chrono::steady_clock::time_point service_end =
         std::chrono::steady_clock::now();
@@ -934,12 +1262,14 @@ bool VdifAtfpUnpackEngine::Finish(const VdifAtfpBlockEmitter& emit,
     return FinishAsync(synchronous, error);
 }
 
-bool VdifAtfpUnpackEngine::FinishAsync(const VdifAtfpBlockEmitter& emit,
+bool VdifAtfpUnpackEngine::FinishAsyncImpl(const VdifAtfpBlockEmitter& emit,
                                        std::string* error) {
     if (!impl_->configured || impl_->finished)
         return Fail("ATFP engine is not configured for an active transfer",
                     error);
-    if (!emit) return Fail("ATFP block emitter is empty", error);
+    if (!impl_->direct_store && !emit) return Fail("ATFP block emitter is empty", error);
+    if (impl_->direct_store && impl_->direct_failed)
+        return Fail("direct transfer has failed", error);
     while (impl_->next_emit_ordinal < impl_->timeline.expected_groups) {
         const std::uint64_t remaining =
             impl_->timeline.expected_groups - impl_->next_emit_ordinal;
@@ -960,13 +1290,14 @@ bool VdifAtfpUnpackEngine::ReleasePublishedBlock(
 }
 
 const VdifAtfpStatistics& VdifAtfpUnpackEngine::statistics() const {
+    impl_->UpdateWorkerTimingStatistics();
     return impl_->statistics;
 }
 
 bool VdifAtfpUnpackEngine::prepared() const { return impl_->prepared; }
 
 std::uint64_t VdifAtfpUnpackEngine::prepared_window_bytes() const {
-    return impl_->prepared ? impl_->layout.window_bytes : 0U;
+    return impl_->prepared ? impl_->payload_window.size() : 0U;
 }
 
 }  // namespace vdif_unpack

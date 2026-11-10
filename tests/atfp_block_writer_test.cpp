@@ -194,7 +194,7 @@ void TestSinkFailuresPoisonOnlyThatWriter() {
     MemorySink commit_sink(24);
     commit_sink.fail_commit = true;
     unpack::AtfpBlockWriter commit_writer;
-    Expect(commit_writer.Configure(24, &commit_sink, &error),
+    Expect(commit_writer.Configure(24, &commit_sink, &error, true),
            "commit-failure writer configures");
     Expect(!commit_writer.Write(MakeView(window, 0, 2), &error),
            "sink commit failure propagates");
@@ -204,6 +204,10 @@ void TestSinkFailuresPoisonOnlyThatWriter() {
                commit_writer.statistics().commit_calls == 1U &&
                commit_writer.statistics().committed_blocks == 0U,
            "failed commit is counted but not reported as published");
+    Expect(commit_writer.statistics().copy.samples == 1U &&
+               commit_writer.statistics().commit.samples == 1U &&
+               commit_writer.statistics().copy_bytes == 24U,
+           "failed commit retains completed copy and attempted commit timing");
 }
 
 void TestAsyncWriterPreservesFifoAndReleasesLeases() {
@@ -222,7 +226,7 @@ void TestAsyncWriterPreservesFifoAndReleasesLeases() {
                    released.push_back(lease);
                    return true;
                },
-               &error),
+               &error, true),
            "async writer configures: " + error);
     unpack::AtfpBlockView first = MakeView(window, 0, 2);
     unpack::AtfpBlockView second = MakeView(window, 2, 2);
@@ -238,11 +242,50 @@ void TestAsyncWriterPreservesFifoAndReleasesLeases() {
            "async writer reports enqueue count");
     Expect(writer.statistics().queue_capacity == 2U,
            "async writer reports queue capacity with its high-water mark");
+    Expect(writer.writer_statistics().timing_diagnostics_enabled &&
+               writer.writer_statistics().copy.samples == 2U &&
+               writer.writer_statistics().copy_bytes == 48U,
+           "finished async snapshot contains every worker copy");
+    Expect(writer.Configure(24, 2, -1, &sink,
+                            [](std::uint64_t, std::string*) { return true; },
+                            &error), "async writer reconfigures default off");
+    Expect(writer.Enqueue(first, &error) && writer.Finish(&error),
+           "reset async writer drains");
+    Expect(!writer.writer_statistics().timing_diagnostics_enabled &&
+               writer.writer_statistics().copy.samples == 0U &&
+               writer.writer_statistics().copy_bytes == 0U,
+           "async reconfiguration resets diagnostic state");
 }
 
 }  // namespace
 
 int main() {
+    {
+        namespace unpack = rdma_dada::modules::vdif_unpack;
+        const std::vector<std::uint8_t> window = MakeWindow();
+        MemorySink sink(24);
+        unpack::AtfpBlockWriter writer;
+        std::string error;
+        Expect(writer.Configure(24, &sink, &error, true), "timed writer configures");
+        Expect(writer.Write(MakeView(window, 3, 2), &error), "timed wrapped copy");
+        Expect(writer.Write(MakeView(window, 2, 1), &error), "timed tail copy");
+        Expect(writer.Finish(&error), "timed writer finishes");
+        Expect(writer.statistics().timing_diagnostics_enabled &&
+                   writer.statistics().copy.samples == 2U &&
+                   writer.statistics().copy_bytes == 36U &&
+                   writer.statistics().commit.samples == 2U,
+               "writer separately reports loop bytes, batches and commits");
+        Expect(sink.committed[0] == Expected(window, 3, 2) &&
+                   sink.committed[1] == Expected(window, 2, 1),
+               "instrumentation preserves wrapped and tail output");
+        Expect(writer.Configure(24, &sink, &error), "writer reconfigures default off");
+        Expect(writer.Write(MakeView(window, 0, 2), &error), "default copy writes");
+        Expect(!writer.statistics().timing_diagnostics_enabled &&
+                   writer.statistics().copy.samples == 0U &&
+                   writer.statistics().copy_bytes == 0U &&
+                   writer.statistics().commit.samples == 0U,
+               "writer reset removes timing measurements when disabled");
+    }
     TestNoWrapAndWrapUseOneBlockEach();
     TestPartialBlockUsesActualAntennaStride();
     TestInvalidViewDoesNotAcquire();
