@@ -1,12 +1,13 @@
 # 项目模块状态
 
-更新日期：2026-08-29
-当前开发分支：`codex/pipeline-architecture`；本轮完成多 Station sender、生产几何
-Power fixture、多 CUDA stream、compute-ring CUDA 注册和 EOD 驱动的 worker transfer
-生命周期，并已通过目标服务器正式验收。
+更新日期：2026-11-10
+当前开发分支：`codex/pipeline-architecture`。多 Station、生产几何 Full Power/coherency
+和数值证据沿用下表的已验收 suite；本轮仅定向合入 unpack direct-ring/NT 路径，
+不合入多服务器控制功能，也不把功能回归当成新的性能验收。
 
 本文是项目当前实现、验收边界和后续顺序的统一入口。数据契约以 `doc/`、`config/`
-和各模块 README 为准；历史设计与执行记录保存在 `docs/superpowers/`。
+和各模块 README 为准。旧计划不再作为执行入口；仍被论文/案例索引引用的历史源和
+尚未完成的设计保留在 `docs/superpowers/`，不能据其旧任务清单重开已完成测试。
 
 ## 状态口径
 
@@ -66,6 +67,12 @@ Power fixture、多 CUDA stream、compute-ring CUDA 注册和 EOD 驱动的 work
 `dada_dbnull -s -z` 用于性能 drain；只有需要检查 `.dada` 内容时才使用
 `dada_dbdisk`。二者是外部 PSRDADA consumer，不属于项目算法模块。
 
+可选 unpack 路径为 `direct-compute-ring`，要求配置与实际 compute ring 均为 48 块；
+保留默认 `window-copy + memcpy` 及显式可变 payload `non-temporal` 对照。
+coordinator 仍是唯一按序发布者，乱序窗口和缺包判定不变。2026-11-10 qths2 验收为
+14 项测试各 3 次及 252 个真实 CPU/PSRDADA 用例，全部通过且清理确认；本轮未重测 30G。
+参数与边界见 [`modules/vdif_unpack/README.md`](../modules/vdif_unpack/README.md)。
+
 ## 算法模块状态
 
 | 模块 | 输入 → 输出 | 状态 | 备注 |
@@ -86,13 +93,14 @@ Power fixture、多 CUDA stream、compute-ring CUDA 注册和 EOD 驱动的 work
 | --- | --- | --- |
 | macOS portable 与 CPU reference | 已通过 | 开发回归，不替代服务器验收 |
 | RTX 3090 CUDA 单模块与组合数值 | 已通过 | Convert、Beamform、Power、Stokes、TimeIntegrate、H2D/D2H |
+| Chapter 3 CPU/CUDA 数值证据 Suite | 正式通过 | suite `module-numerical-20260906T100000Z` 固定三轮全部 PASS，统一记录十个 module/backend 的 shape/bytes、容差、max abs/rel、NaN/Inf 与工具链/二进制身份；已导入 `test-results/module-suites/` 并提升到 `accepted-module-results.json` |
 | Resolved Plan + PSRDADA + CUDA worker integration | 已通过 | 三次 clean repetition；header/geometry/EOD/cleanup 通过 |
 | ATFP unpack 功能与 ring integration | 已通过 | full/partial/连续 transfer、补零、ATFP bytes、header/EOD |
 | 旧串行/TFPA 路径 | 已淘汰 | 实时性不足，已由 ATFP + 并行 unpack + direct receive 替代 |
 | 30 Gbps receive-only，60 s | 正式通过 | 1 warm-up + 3 measured；每轮 accepted=published=54,505,814，CQ/repost/长度错误为 0，固定端口、EOD、cleanup 通过 |
 | RDMA placement 对照，30 Gbps/60 s | 已完成 | `NSGE=2` direct suite `rdma2dada-30Gbps-60s-20260829T054121Z` 四轮精确闭合；staged-copy suite `rdma2dada-30Gbps-60s-20260829T055947Z` 四轮均出现约 0.54% receiver deficit，作为受控性能失败边界保留，并由 `evidence-adjudications.json` 覆盖旧 runner 的 PASS 判定 |
 | 30 Gbps receive + unpack，60 s | 正式通过 | 1 warm-up + 3 measured；固定 receiver CPU13、worker CPU14--19、sink CPU20、NUMA1、1 秒 preparation；sender/receiver/unpack/dbnull 精确闭合，missing/late/duplicate/header error 为 0 |
-| 469-Station unpack 1/2/4 parser 对照 | 已完成 | 60 s、1 warm-up + 3 measured 严格匹配；1 parser 四轮均 `PERFORMANCE_FAIL`，P95 service 中值 28.38 ms；2 parsers 通过，P95 11.24 ms/18.43% headroom；4 parsers 通过，P95 9.05 ms/47.09% headroom。详见 `docs/results/unpack-worker-scaling-20260905.md` |
+| 469-Station unpack 1/2/4 parser 对照 | 已完成 | 60 s、1 warm-up + 3 measured 严格匹配；1 parser 四轮均 `PERFORMANCE_FAIL`，P95 service 中值 28.38 ms；2 parsers 通过，P95 11.24 ms/18.43% headroom；4 parsers 通过，P95 9.05 ms/47.09% headroom。精确 suite 见 `docs/results/accepted-results.json` |
 | Receiver 停止排空 | 已通过服务器验收 | 固定 1 秒 drain；四轮 drain 约 1.000 秒，期间 completion/repost 正常，`completions_after_stop=0` |
 | 35 Gbps unpack-only，60 s | 未通过 | receiver 接收量约为计划的一半；尚未证明 unpack 是首个饱和阶段 |
 | 完整 GPU pipeline 预算 | 已通过服务器验收 | 编译器报告双速率来源、20% deadline、逐级/合计传输和显存；RTX 3090 Release/CUDA 回归 3/3，30 Gbps 当前 deadline 11.184810 ms；不代表实时速率通过 |
@@ -115,7 +123,7 @@ GPU-only Power 匹配压力与饱和边界已经完成：direct/1 最高已证�
 47.5 Gbps，具备一块 H2D 前瞻的 staged/3 最高已证稳定点为名义 90 Gbps。
 GPU 细分性能指标不属于本文范围；
 coherency/Stokes 已由生产几何 Full 正式 suite 覆盖，不再重复执行 GPU-only suite。
-详细证据与边界见 [`VDIF_UNPACK_STATUS.md`](VDIF_UNPACK_STATUS.md)。
+精确 suite、证据裁决及查询方式见 [`results/README.md`](results/README.md)。
 
 ## 下一阶段顺序
 
@@ -123,11 +131,9 @@ coherency/Stokes 已由生产几何 Full 正式 suite 覆盖，不再重复执�
 2. 保留已完成的 RDMA staged-copy 与 NSGE=2 direct placement 匹配对照及其证据裁决，不再为同一结论重跑。
 3. GPU-only Power direct/1 与 staged/3 饱和边界已经收口；复用各自权威 suite，后续不补 GPU 细分性能指标或重复 coherency GPU-only，直接推进其余论文模块证据与 module registry。
 
-具体可执行任务见
-[`docs/superpowers/plans/2026-08-19-receiver-admission-and-full-pipeline-acceptance.md`](superpowers/plans/2026-08-19-receiver-admission-and-full-pipeline-acceptance.md)。
-论文第3章模块级证据与优化比较使用独立计划
-[`docs/superpowers/plans/2026-08-24-chapter3-module-validation-evidence.md`](superpowers/plans/2026-08-24-chapter3-module-validation-evidence.md)；
-该计划不把第4章完整链路、多 GPU/多节点或端到端 headroom 纳入第3章门禁。
+现行命令和模块数值 Suite 入口见 [`tests/README.md`](../tests/README.md)，
+正式协议与清理规则见 [`agents/testing.md`](agents/testing.md)。不以历史计划中的
+未勾选任务替代当前状态；第3章模块门禁不混入第4章多 GPU/多节点要求。
 
 ## 当前限制
 
@@ -155,13 +161,19 @@ coherency/Stokes 已由生产几何 Full 正式 suite 覆盖，不再重复执�
 - 增大 ring 只能吸收突发，不能修复稳态服务率不足。
 - `DumpToDada()` 是旧实现，不作为 pipeline sink。
 
-## 剩余测试工作
+## 后续工作
 
 1. Power GPU-only block writer、严格 header 契约、direct/1 对 staged/3 与各自饱和边界均已收口；
    coherency/Stokes 复用生产几何 Full 正式结果，不再单独运行 GPU-only。
 2. unpack 的低开销 active service、CPU、queue/ring HWM 指标和 1/2/4 parser
    worker 受控比较已经完成并写入 accepted evidence；该比较称为 worker-count scaling，
    不称为串行到并行 speedup。
-3. 用统一 Chapter 3 module suite 打包现有 CPU/CUDA 数值门禁的三次重复、身份和误差字段。
+3. CPU/CUDA 数值三轮证据已统一为 module suite，按
+   `docs/results/accepted-module-results.json` 查询，不重复打包或补跑。
 4. 未变化的 Full Power/coherency 与 receive/unpack 正式功能基线直接复用；只有后续产品
    行为发生实质变化时才重跑受影响拓扑。
+5. 通用 module registry、`pipelinectl` 和 `dada2rdma` 仍待开发。registry 必须逐级校验
+   stage/order/dtype/memory/shape，并在创建资源前拒绝非法链；`pipelinectl` 只负责
+   artifact/ring/进程、readiness、mandatory Station 失败整链中止及精确定向清理，不执行算法。
+6. 长时间、多 transfer、低错误率和异常恢复按独立任务验收。新增 JSON 参数须同步
+   schema/parser、example/compiler、resolved/header、检查工具和边界测试；可推导量不重复配置。

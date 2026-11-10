@@ -66,12 +66,19 @@ is burst tolerance; it is not evidence of sufficient steady-state service rate.
   exact sender/receiver closure, fixed source ports, clean dbnull/EOD and
   cleanup; result root:
   `/home/user/wy/task8c-drain-results/drain-receive-30Gbps-60s-20260826-r2`;
-- receive+unpack 30 Gbps/60 s completed the same repetition contract with
-  exact sender→receiver→unpack closure and zero missing/late/duplicate/header
-  errors; result root:
-  `/home/user/wy/task8c-unpack-results/unpack-30Gbps-60s-20260826-r3`;
-- the accepted unpack profile fixes receiver CPU 13, coordinator/parser/writer
-  CPUs 14--19, sink CPU 20, NUMA1, WR depth 1024, poll batch 32, source ports,
+- production `A=469,F=4,P=1` receive+unpack at 30.2505 Gbps/60 s completed
+  the same repetition contract with exact sender→receiver→unpack closure and
+  zero missing/late/duplicate/header errors for both two and four parser
+  workers; result roots:
+  `/home/user/wy/task8c-multistation-unpack-workers-2-results/unpack-30.2505Gbps-60s-20260905T075730Z`
+  and
+  `/home/user/wy/task8c-multistation-unpack-workers-4-results/unpack-30.2505Gbps-60s-20260905T081600Z`;
+- the matched one-parser characterization is retained at
+  `/home/user/wy/task8c-multistation-unpack-workers-1-characterization-results/unpack-30.2505Gbps-60s-20260905T084505Z`
+  and records a repeatable performance failure rather than an accepted
+  throughput point;
+- the accepted unpack profile fixes receiver CPU 13, role-specific unpack
+  CPUs, sink CPU 20, NUMA1, WR depth 1024, poll batch 32, source ports,
   ring/window geometry and one-second preparation.
 
 ### Parser-worker scaling

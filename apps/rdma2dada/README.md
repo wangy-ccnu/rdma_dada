@@ -17,9 +17,38 @@ tuning options; no geometry-changing override exists.
 `--preflight-only` validates the plan and receiver device without accessing the
 ring.
 
-The RAW_PACKET flow matches only destination MAC, destination IPv4 and
-destination UDP port. Source MAC, IPv4 and UDP port are wildcarded so packets
-from every configured FPGA/Station reach the same receive queue.
+## NIC flow filtering: current behavior and deferred extension
+
+The current RAW_PACKET flow matches IPv4/UDP traffic by destination MAC,
+destination IPv4 and destination UDP port. Those destination values come from
+the observation configuration, but the choice of fields to match is fixed in
+code:
+
+- Destination MAC/IP/UDP-port masks are all ones: exact matching.
+- Source MAC/IP/UDP-port values and masks are all zero: wildcard matching,
+  not matching a sender whose address is zero.
+- Observation configuration and receiver CLI do not expose source filters or
+  selectable match masks. Packets from any source satisfying the destination
+  rule can reach the same receive queue; this is not a configured-Station
+  whitelist. Station participation and Station-ID-to-A-axis mapping are handled
+  downstream by unpack.
+
+`BuildDestinationUdpFilter` in `src/io/rdma/receive_policy.cpp` constructs these
+fixed masks. `create_flow` in `src/io/rdma/verbs_context.cpp` transfers both source
+and destination values/masks into the NIC flow specifications. The lower-level
+structure already contains source fields, but they are not user-configurable.
+These rules select traffic; they do not perform rate limiting or congestion
+control.
+
+Deferred direction (not implemented): separate receiver endpoint configuration
+from an observation/test-selected flow-match policy, allowing exact matching or
+wildcarding of source and destination MAC/IP/UDP-port fields. Keep the current
+destination-only policy as the backward-compatible default. If multiple sender
+rules are supported, match conditions within a rule are ANDed and rules are
+ORed into the same QP/CQ; these identify physical sender endpoints, not individual
+Station IDs. Hardware support, flow-handle cleanup and positive/negative filter
+tests must be validated before accepting that extension. Existing performance
+results remain evidence of the current destination-only policy.
 
 A single RAW_PACKET QP/CQ and receive thread use exactly two SGEs per WR. SGE0
 receives the fixed 42-byte Ethernet/IPv4/UDP header into scratch memory; SGE1

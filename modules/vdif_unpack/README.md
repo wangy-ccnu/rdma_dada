@@ -89,4 +89,4 @@ CPU correctness uses deterministic `SyntheticVdifSource` arrival profiles and
 independent byte-level golden data. PSRDADA lifecycle and affinity are composed
 by `apps/vdif_unpack_worker`; the direct receiver boundary and current rate
 evidence are summarized in
-[`../../docs/VDIF_UNPACK_STATUS.md`](../../docs/VDIF_UNPACK_STATUS.md).
+[`../../docs/PROJECT_STATUS.md`](../../docs/PROJECT_STATUS.md).

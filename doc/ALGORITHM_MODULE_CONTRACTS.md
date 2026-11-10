@@ -754,9 +754,8 @@ cuBLAS handle/workspace、context 和驱动保留显存，服务器预检必须�
 6. 在 Linux/CUDA 服务器运行 kernel correctness、block geometry 和 EOD 测试。
 7. 对比 CPU reference 与 GPU 输出后，再开始下一个模块。
 
-后续实现顺序、每阶段完成标准、统一的输入输出门禁和 JSON 参数扩展规则见
-[`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md)。该计划是当前执行基线；本文件只定义
-数据和模块契约，不再维护一份可能与实施进度不一致的开发顺序。
+实现状态和后续工作见 [`PROJECT_STATUS.md`](../docs/PROJECT_STATUS.md)，正式验收规则见
+[`testing.md`](../docs/agents/testing.md)。本文件只定义数据和模块契约，不另行维护开发进度。
 
 ## 19. 实现前仍需确认的信息
 

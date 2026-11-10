@@ -5,9 +5,9 @@
 ATFP→TFPA 转换，以及 Beamform、Power/Stokes、Time Integration 组成的双 ring
 `pipeline_worker`。功能、数值和 PSRDADA/CUDA 集成已经通过对应服务器验收；
 `rdma2dada` receive-only 和 `rdma2dada + vdif_unpack_worker` 已分别完成 30 Gbps、
-60 秒、1 warm-up + 3 measured 的正式重复门禁。当前双 Station 小几何完整链也已完成
-30 Gbps、60 秒、1 warm-up + 3 measured 的正式重复门禁；该结果不代表约 500 Station
-生产矩阵、多 GPU 扩展或 20% 实测 headroom 已验收。
+60 秒、1 warm-up + 3 measured 的正式重复门禁。469-Station 生产几何的 Full Power
+和 Full coherency/Stokes 也已分别完成相同重复协议；不据此外推多 GPU 扩展或额外
+20% 实测 headroom。
 
 各应用、算法、配置、测试和后续工作的统一状态见
 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)。
@@ -31,8 +31,8 @@ ATFP→TFPA 转换，以及 Beamform、Power/Stokes、Time Integration 组成的
 完整的目标架构和 header 传播规则见 [doc/PIPELINE_ARCHITECTURE.md](doc/PIPELINE_ARCHITECTURE.md)。
 算法模块的输入输出、`TFPA/TFPB/TFBS` 数据布局、独立积分模块和 worker 调用规则见
 [doc/ALGORITHM_MODULE_CONTRACTS.md](doc/ALGORITHM_MODULE_CONTRACTS.md)。
-后续开发顺序、各阶段验收标准、模块输入输出门禁和配置参数扩展规则见
-[doc/DEVELOPMENT_PLAN.md](doc/DEVELOPMENT_PLAN.md)。
+后续工作见 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)，验收规则见
+[docs/agents/testing.md](docs/agents/testing.md)。
 
 ## 分层与目录
 
@@ -173,17 +173,15 @@ full 则在现有 sender→`rdma2dada`→unpack 链后复用同一个 `pipeline_
   发布 output ring。模块/CUDA 门禁、1 Gbps 重复正确性和双 Station 小几何 30 Gbps、
   60 秒完整链重复门禁均已通过；生产 Power `A=469,F=4,P=1,B=350` 与生产
   coherency/Stokes `A=469,F=2,P=2,B=350` 也已分别通过同一重复协议。
-- GPU-only 压力路径暂缓。现有 `dada_junkdb` 路径和计划中的版本化压力 writer 不作为
-  当前完成项，也不影响已经通过的 full-chain 验收；恢复该工作时需重新确认严格 header、
-  block pacing 和生产几何契约，并完成 `SYNCHRONOUS_DIRECT/1` 与
-  `STAGED_PIPELINE/3` 的受控比较。
+- GPU-only 的生产几何压力与 direct/1、staged/3 对照已有独立分支测试证据，查询入口见
+  [docs/results/README.md](docs/results/README.md)。测试证据不表示相应实验分支已合入
+  当前分支；不能用旧 `dada_junkdb` 路径或计划速率替代实际 writer 计数和速率。
 - Project VDIF v1 已固定 32-byte header、TFP/IQ payload 和 Station-ID 聚合契约；
   unpack 采用 coordinator、固定 parser worker pool 和单 compute writer，并支持显式线程
   affinity。receive-only 与 unpack 已使用固定 CPU/NUMA、source port、ring/window 和
   1 秒 preparation 配置，分别通过 30 Gbps、60 秒、1 warm-up + 3 measured；35 Gbps
   尚未通过。生产规模 1/2/4 parser 对照进一步证明 1 parser 不能维持该档速率，2/4
   parsers 均通过，4 parsers 提供更高 P95 service headroom。生产规模 Station→A、Power
-  与 coherency/Stokes 完整链已经通过；低错误率、
-  GPU-only 模块性能、阶段 P50/P95、利用率和额外 headroom 仍未完成。
+  与 coherency/Stokes 完整链已经通过；长时间连续观测、低错误率和异常恢复仍需独立验收。
 - `DumpToDada()` 仍是旧实现，不应用作 pipeline sink；性能 drain 使用
   `dada_dbnull -s -z`，只有需要物化检查数据时才使用 `dada_dbdisk`。

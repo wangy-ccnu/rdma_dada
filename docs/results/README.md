@@ -14,11 +14,25 @@ user's explicit approval. Each promoted item also retains the verified
 path, so the selected evidence remains externally traceable after runtime
 catalogs are cleaned or moved.
 
-Controlled experiment interpretations may be indexed by a dated Markdown file
-in this directory. Such a file must cite exact suite IDs and manifest hashes;
-it never replaces the catalog artifacts or imply promotion. The production
-unpack worker-count comparison is indexed in
-`unpack-worker-scaling-20260905.md`.
+HF results are physically grouped under `/home/user/wy/test-results/`.
+After relocation, the current path for a historical `origin.remote_suite_root`
+is recorded in `/home/user/wy/test-results/locations.json`: use the longest
+matching `old` prefix and retain the remaining suffix under `new`. This is a
+lookup map, not an automatic redirect. Preserve frozen origins and suite bytes;
+the readable parent contains the original suite-ID directory used by importers.
+
+The production unpack 1/2/4-parser comparison is selected in
+`accepted-results.json`. Query the exact suite IDs there and read their compact
+run JSON for service times, CPU cost, headroom and count closure; do not
+reconstruct measurements from a second prose summary.
+
+`accepted-module-results.json` is the separate tracked discovery index for
+three-repetition CPU/CUDA numerical module suites. These suites have no
+rate-point topology and are imported under
+`test-results/module-suites/<suite-id>/` with
+`scripts/module_numerical_suite.py`. Only the runner's `promote` command may
+update this index; reporting tasks then read the indexed compact JSON rather
+than reconstructing numerical claims from prose or build logs.
 
 ## Evidence adjudications
 

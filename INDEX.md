@@ -9,8 +9,3 @@
 - [apps/README.md](apps/README.md): executable composition roots.
 - [modules/README.md](modules/README.md): independent algorithm-module contract.
 - [tests/README.md](tests/README.md): test coverage, build conditions and direct/CTest invocation commands.
-
-`doc/NON_CONTIGUOUS_MEMORY_SOLUTION.md` and
-`doc/PSRDADA_ROCE_INTEGRATION.md` describe parts of the former standalone demo
-and are retained as implementation history. Their paths, commands and
-DirectToRing discussion may be outdated.
