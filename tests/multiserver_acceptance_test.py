@@ -901,6 +901,104 @@ class NTEvidenceTest(unittest.TestCase):
     def test_valid_completed_nt_evidence_is_accepted(self):
         self.verify()
 
+    def test_experiment_collection_requires_native_geometry_and_measured_sender_rate(self):
+        self.runner.suite['schema_version']=3
+        self.runner.experiment=dict(rate_tolerance_ppm=20000,assignments=[dict(server_id='node-a',gpu_id=0,nchan=4)])
+        run=self.runner.inputs['run'];run['global_document']['assignments']=[dict(server_id='node-a',gpu_id=0,nchan=4,first_channel_id=100)]
+        run['bundle']['instances'][0]['observation_sha256']=self.owner['observation_sha256']
+        run['bundle']['bundle_id']=self.owner['bundle_id']
+        self.status.update(phase='FINISHED',result='PASS',unknown_instances=[])
+        self.instance.update(possibly_owned=False,cleanup='CONFIRMED')
+        profile=run['bundle']['instances'][0]['deployment'];profile.update(
+            receiver=dict(destination_mac='02:00:00:00:00:02',device='mlx5_0'),
+            flow=dict(match=dict(destination_ip='174.0.1.111',destination_port=10000,protocol='UDP')))
+        run['global_document']['observation'].update(observation_id='run',npol=1)
+        proof=self.launch['runtime_evidence'];receiver=dict(proof['ids'],schema_version=1,pid=103,
+            input_key=0x3100,committed_bytes=16908804000,committed_blocks=1025,eod=True,ok=True)
+        proof['receiver_result']=receiver
+        plan='/task/run/compiled/resolved_observation.json'
+        proof['resolved_receiver']=dict(proof['ids'],samples_per_packet=512,
+            observation=dict(run['global_document']['observation'],first_channel_id=100,nchan=4),
+            receiver=dict(profile['receiver'],destination_ip='174.0.1.111',destination_port=10000))
+        proof['processes'].append(dict(role='receiver',owner=self.owner,process=dict(pid=103),state='EXITED',returncode=0,
+            argv=['/bin/receiver','--plan',plan]))
+        for name in ('receiver.result','receiver.argv','compiled/resolved_observation.json'):
+            self.artifacts[name]=dict(path='/task/run/'+name,sha256='e'*64)
+        proof['validation_report']['derived'].update(expected_groups=32769,group_period_ps=512000000,
+            payload_bytes=4096,raw_block_bytes=16512000,compute_block_bytes=16384000)
+        self.row['sender_stats']=[];run['experiment_senders']={}
+        for peer,begin,end,count,rate,digest,ip in (
+            ('qtpulsar1',1000,1063,2064447,4.0635,'e'*64,'174.0.1.100'),
+            ('qtpulsar2',1063,1125,2031678,3.999,'f'*64,'174.0.1.101')):
+            ids=list(range(begin,end));nbytes=count*4128
+            run['experiment_senders'][peer]=[dict(server_id='node-a',gpu_id=0,observation_sha256='c'*64,
+                config_sha256=digest,source=dict(ip=ip,port=41000),destination=dict(ip='174.0.1.111',port=10000,path_mtu=9000),
+                station_ids=ids,target_bps=round(rate*10**9))]
+            stats=dict(source_ip=ip,source_port=41000,destination_ip='174.0.1.111',destination_port=10000,
+                station_ids=ids,station_counts=[dict(station_id=s,sent_packets=32769,scheduled_packets=32769) for s in ids],
+                sent_packets=count,scheduled_packets=count,failed_packets=0,payload_bytes=nbytes,
+                target_payload_gbps=rate,elapsed_ns=16777728000)
+            self.row['sender_stats'].append(dict(schema_version=3,server_id='node-a',gpu_id=0,
+                station_ids=ids,config_sha256=digest,groups=32769,expected_packets=count,expected_payload_bytes=nbytes,
+                state='EXITED',returncode=0,identity=dict(owner=dict(self.owner,generation='sender-generation')),
+                stats=stats))
+        collection=self.collection()
+        self.runner._verify_collection(collection,self.status,'all_ready')
+        self.assertAlmostEqual(collection['sender_rate']['sum_sender_actual_udp_payload_gbps'],8.0625)
+        self.assertEqual(collection['sender_rate']['tolerance_ppm'],20000)
+        for extra in ([],[dict(run['bundle']['instances'][0],gpu_id=1)]):
+            run['bundle']['instances'].extend(extra)
+            terminal=copy.deepcopy(self.status)
+            missing=copy.deepcopy(self.collection())
+            if not extra:
+                terminal['instances']=[];missing.update(instances=[],launches=[])
+            with self.subTest(missing='one' if extra else 'all'),self.assertRaisesRegex(ValueError,'participant'):
+                self.runner._verify_collection(missing,terminal,'all_ready')
+            if extra:run['bundle']['instances'].pop()
+        for changed in (dict(observation_sha256='e'*64),dict(state='FAILED'),dict(possibly_owned=True),dict(cleanup='UNKNOWN')):
+            terminal=copy.deepcopy(self.status);terminal['instances'][0].update(changed)
+            with self.subTest(terminal=changed),self.assertRaisesRegex(ValueError,'participant'):
+                self.runner._verify_collection(self.collection(),terminal,'all_ready')
+        for mutation in ('slow','no-time','sender-owner','source','unplanned-sender','derived','receiver-bytes','receiver-eod',
+                         'receiver-port','receiver-covered-channels','receiver-plan-argv'):
+            bad=copy.deepcopy(self.collection());stats=bad['instances'][0]['sender_stats'];native=bad['launches'][0]['runtime_evidence']
+            if mutation=='slow':stats[0]['stats']['elapsed_ns']*=2
+            elif mutation=='no-time':del stats[0]['stats']['elapsed_ns']
+            elif mutation=='sender-owner':stats[0]['identity']['owner']['observation_sha256']='0'*64
+            elif mutation=='source':stats[0]['stats']['source_port']+=1
+            elif mutation=='unplanned-sender':stats.pop()
+            elif mutation=='derived':native['validation_report']['derived']['expected_groups']-=1
+            elif mutation=='receiver-bytes':native['receiver_result']['committed_bytes']-=4128
+            elif mutation=='receiver-eod':native['receiver_result']['eod']=False
+            elif mutation=='receiver-port':native['resolved_receiver']['receiver']['destination_port']+=1
+            elif mutation=='receiver-covered-channels':native['resolved_receiver']['observation']['first_channel_id']+=1
+            else:native['processes'][-1]['argv'][-1]+='.other'
+            with self.subTest(mutation=mutation),self.assertRaises(ValueError):
+                self.runner._verify_collection(bad,self.status,'all_ready')
+        self.runner.suite.update(endpoints={'node-a':{}},fixture_endpoints={k:{} for k in
+            ('node-a','qtpulsar1','qtpulsar2')})
+        # No summary is present (e.g. interruption immediately after result.json publication).
+        self.runner.inputs['other']=copy.deepcopy(run)
+        case=dict(name='all_ready');item=dict(run_id='run',bundle_path='/task/bundle',global_path='/task/global.json')
+        flags={k:True for k in ('processes_gone','descendants_gone','resources_gone','sender_processes_gone')}
+        identity=self.runner.suite['identity']
+        cleanup=dict(flags,identity=identity,failures=[],peers=[dict(flags,peer_id=peer,run_id='run',identity=identity,
+            role='receiver' if peer=='node-a' else 'sender') for peer in ('node-a','qtpulsar1','qtpulsar2')])
+        result=dict(case='all_ready',run_id='run',TEST_RESULT='PASS',CLEANUP_RESULT='PASS',
+            binding=self.runner._binding(case,item),input_identities=run['input_identities'],
+            collection=collection,final_status=self.status,cleanup_evidence=cleanup)
+        with tempfile.TemporaryDirectory(prefix='experiment-cached-result-') as directory:
+            path=Path(directory)/'result.json';path.write_text(json.dumps(result))
+            self.runner._cached_result(case,item,path)
+            for mutation in ('swap-final','swap-cleanup','false-cleanup','duplicate-peer'):
+                bad=copy.deepcopy(result);evidence=bad['cleanup_evidence']
+                if mutation=='swap-final':bad['final_status']['run_id']='other'
+                elif mutation=='swap-cleanup':evidence['peers'][0]['run_id']='other'
+                elif mutation=='false-cleanup':evidence['peers'][0]['resources_gone']=False
+                else:evidence['peers'][0]=evidence['peers'][1]
+                path.write_text(json.dumps(bad))
+                with self.subTest(mutation=mutation),self.assertRaises(ValueError):self.runner._cached_result(case,item,path)
+
     def test_wrong_mode_identity_bytes_registration_or_missing_artifacts_is_rejected(self):
         for mutation in ('mode','pid','argv','missing-final','fence','registration','artifact','budget'):
             launch=copy.deepcopy(self.launch);proof=launch['runtime_evidence']

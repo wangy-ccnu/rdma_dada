@@ -22,14 +22,18 @@ from multiserver_fixture import deployment_example, global_example, write_weight
 from scripts.multiserver.bundle import (_canonical, _publish_exclusive, _read_json,
     _safe_path, _sha_file, build_bundle)
 from scripts.multiserver_acceptance import (load_suite, normal_repetition_selection,
-    P3_CASES, P3_CAMPAIGN, P3_NT_SUITE, P3_NORMAL_NT_SUITE, P3_QTHS1_NT_SUITE)
+    P3_CASES, P3_CAMPAIGN, P3_NT_SUITE, P3_NORMAL_NT_SUITE, P3_QTHS1_NT_SUITE,
+    EXPERIMENT_CAMPAIGN, EXPERIMENT_PACKET, EXPERIMENT_BLOCK, EXPERIMENT_INTEGRATION,
+    EXPERIMENT_RINGS, EXPERIMENT_EXECUTION, EXPERIMENT_SENDERS, load_experiment,
+    experiment_channels, experiment_duration, experiment_flow, experiment_sender,
+    experiment_sender_bytes, experiment_target_bps, experiment_window_end, _digest)
 from scripts.multiserver.host_agent import validate_deployment
 from scripts.multiserver.deployment import validate_deployment as validate_layout
 from scripts.multiserver.pipeline_runtime import ring_footprint
 from scripts.multiserver.transport import SSHHostAdapter
 
 RECEIVERS = ('qths1', 'qths2')
-SENDERS = ('qtpulsar1', 'qtpulsar2')
+SENDERS = EXPERIMENT_SENDERS
 UTC_FORMAT = '%Y-%m-%d-%H:%M:%S'
 
 
@@ -60,7 +64,7 @@ def validate_operator(operator, now, receivers=RECEIVERS):
         raise ValueError('explicit Phase0 absolute path and SHA256 required')
     if (set(operator['endpoints']) != set(receivers+SENDERS) or
             set(operator['receivers']) != set(receivers) or set(operator['senders']) != set(SENDERS)):
-        raise ValueError('exact observed four-host topology required')
+        raise ValueError('exact observed selected receiver and sender endpoints required')
     for endpoint in operator['endpoints'].values():
         if set(endpoint) != {'ssh_host', 'python_path', 'known_hosts_file'}:
             raise ValueError('existing HF alias/python/known-host endpoint facts required')
@@ -88,14 +92,22 @@ def validate_operator(operator, now, receivers=RECEIVERS):
     return first
 
 
-def write(path, value):
+def write(path, value, *, serialize=_canonical):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with path.open('xb') as stream:
         os.chmod(path, 0o600)
-        stream.write(_canonical(value))
+        stream.write(serialize(value))
 
 
-def inventory(evidence, operator, receivers=RECEIVERS):
+def observed_links(evidence, receivers):
+    endpoint=evidence['endpoint_facts']
+    return dict(senders={name:endpoint[name]['data_ip'] for name in SENDERS},receivers={
+        name:dict(ip=endpoint[name]['data_ip'],mac=endpoint[name]['mac'],
+            interface=endpoint['receiver_interface'],device=endpoint['rdma_device'],
+            verbs_port=endpoint['verbs_port'],mtu=endpoint['MTU']) for name in receivers})
+
+
+def inventory(evidence, operator, receivers=RECEIVERS, *, experiment=None):
     """Use the supplied current Phase0 facts; never infer GPU NUMA from ordinal."""
     try:
         if evidence['TEST_RESULT']!='PHASE0_COMPLETE':raise ValueError('Phase0 not complete')
@@ -114,11 +126,16 @@ def inventory(evidence, operator, receivers=RECEIVERS):
                 gpus[str(gpu)]=dict(uuid=row[2],vram_bytes=int(row[4].split()[0])*1024**2,
                     numa_node=observed['GPU_affinity']['physical_gpu'+str(gpu)+'_numa'])
                 if operator['receivers'][name]['binaries']['gpu_probe']['path']=='':raise ValueError('GPU probe missing')
-            if set(gpus)!={'0','1'}:raise ValueError('two observed GPUs required')
+            if experiment is None:
+                if set(gpus)!={'0','1'}:raise ValueError('two observed GPUs required')
+            else:
+                selected={str(a['gpu_id']) for a in experiment['assignments'] if a['server_id']==name}
+                if not selected<=set(gpus):raise ValueError('experiment GPU absent from observed inventory: '+name)
             result['hosts'].append(dict(physical_host_id=name,aliases=[name],
                 ram_bytes=int(observed['capacity']['meminfo']['MemTotal'].split()[0])*1024,
                 cpus=copy.deepcopy(cpu['cpus']),gpus=gpus,
-                nics={endpoint['receiver_interface']:dict(physical_port=name+'-mlx5_0-port1',
+                nics={endpoint['receiver_interface']:dict(physical_port='{}-{}-port{}'.format(
+                    name,endpoint['rdma_device'],endpoint['verbs_port']),
                     rdma_device=endpoint['rdma_device'],verbs_port=endpoint['verbs_port'],
                     mac_address=facts['mac'],mtu=endpoint['MTU'],transport_overhead_bytes=28,
                     ethernet_frame_overhead_bytes=18,supported_match_fields=[
@@ -131,7 +148,7 @@ def inventory(evidence, operator, receivers=RECEIVERS):
         raise ValueError('explicit Phase0 facts incomplete: '+str(error)) from error
 
 
-def inputs(run_id, utc, campaign_root, evidence, *, qths1_only=False, duration_seconds='60.000256'):
+def inputs(run_id, utc, campaign_root, evidence, *, qths1_only=False, duration_seconds='60.000256', experiment=None):
     document = global_example()
     document['observation'].update(observation_id=run_id, utc_start=utc, duration_seconds=duration_seconds)
     document['observation']['station_ids'] = list(range(1000,1125))
@@ -142,6 +159,27 @@ def inputs(run_id, utc, campaign_root, evidence, *, qths1_only=False, duration_s
     document['assignments'] = []
     deployments = dict(schema_version=1, feature_root=str(campaign_root), profiles={})
     template = deployment_example()['profiles']['example-node-a-gpu0']
+    if experiment is not None:
+        document['observation'].update(station_ids=experiment['station_ids'],sample_interval_ps=experiment['sample_interval_ps'])
+        document['channels'],document['assignments']=experiment_channels(experiment)
+        document['wire']['samples_per_packet']=EXPERIMENT_PACKET
+        document['time_grid']['samples_per_block']=EXPERIMENT_BLOCK
+        document['processing']['integration']['length']=EXPERIMENT_INTEGRATION
+        document['processing']['weights']['weights_id']='p3-fixed-f{}-p1-a{}-b2'.format(
+            document['channels']['nchan'],len(experiment['station_ids']))
+        links=observed_links(evidence,{a['server_id'] for a in experiment['assignments']})['receivers']
+        for placement,assignment in zip(experiment['assignments'],document['assignments']):
+            host=placement['server_id'];gpu=placement['gpu_id'];link=links[host]
+            profile=copy.deepcopy(template)
+            profile.update(server_id=host,gpu_id=gpu,flow=experiment_flow(placement,link),
+                receiver=dict(device=link['device'],destination_mac=link['mac']),
+                paths={role+'_dir':'state/{}/{}/{}-gpu{}'.format(host,folder,run_id,gpu)
+                       for role,folder in (('run','runs'),('log','logs'))},
+                ring_counts=copy.deepcopy(EXPERIMENT_RINGS),
+                execution=dict(EXPERIMENT_EXECUTION,receiver_wr_num=experiment['receiver_wr_num']))
+            profile.update({k:copy.deepcopy(placement['deployment'][k]) for k in ('cpu','numa','rings','reservation')})
+            deployments['profiles'][assignment['deployment_profile']]=profile
+        return document,deployments
     instances=(('qths1',0,4),('qths1',1,4))
     if not qths1_only:instances+=(('qths2',0,4),('qths2',1,3))
     for index, (host, gpu, channels) in enumerate(instances):
@@ -196,7 +234,7 @@ def memory_gate(evidence, document, profiles, operator, receivers=RECEIVERS):
                 if p['reservation']['gpu_vram_bytes']>gpu_free:
                     raise ValueError('GPU memory reservation exceeds observed free memory')
                 rows.append(dict(gpu_id=p['gpu_id'],host_ring_bytes=physical,pinned_output_bytes=pinned,
-                    compute_registration_bytes=shape['full_compute_bytes']*48,
+                    compute_registration_bytes=shape['full_compute_bytes']*p['ring_counts']['compute'],
                     host_reservation_bytes=p['reservation']['host_ram_bytes'],
                     gpu_reservation_bytes=p['reservation']['gpu_vram_bytes'],observed_gpu_free_bytes=gpu_free))
             result[host]=dict(observed_available_bytes=free,host_reservation_bytes=reserved,instances=rows,
@@ -307,27 +345,40 @@ def negative_copy(local, installed, item):
 
 
 def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
-                      qths1_only=False, normal_only=False, duration_seconds='60'):
+                      qths1_only=False, normal_only=False, duration_seconds=None, experiment=None):
     """Publish one all-or-nothing tree; existing output is never replaced."""
     output = _safe_path(output)
     if output.exists():
         raise ValueError('campaign output already exists')
-    if type(qths1_only) is not bool or duration_seconds not in ('60','16.777728'):
+    if type(qths1_only) is not bool or duration_seconds not in (None,'60','16.777728'):
         raise ValueError('explicit qths1-only boolean and supported nominal duration required')
     if type(normal_only) is not bool:
         raise ValueError('explicit normal-only boolean required')
-    if qths1_only and duration_seconds!='60':
+    if qths1_only and duration_seconds not in (None,'60'):
         raise ValueError('qths1-only requires nominal 60 seconds')
-    receivers=('qths1',) if qths1_only else RECEIVERS
     operator=copy.deepcopy(operator)
+    if experiment is not None:
+        if qths1_only or normal_only or duration_seconds is not None:
+            raise ValueError('experiment replaces legacy generation shape/duration flags')
+        experiment=load_experiment(experiment)
+        receivers=tuple(dict.fromkeys(a['server_id'] for a in experiment['assignments']))
+        if not set(receivers)<=set(operator['receivers']):
+            raise ValueError('experiment receiver absent from operator facts')
+        for host in set(operator['receivers'])-set(receivers):
+            del operator['receivers'][host]
+            operator['endpoints'].pop(host,None)
+        duration=experiment_duration(experiment)
+    else:
+        receivers=('qths1',) if qths1_only else RECEIVERS
+        duration_seconds=duration_seconds or '60'
+        duration=dict(requested_seconds=duration_seconds,
+            effective_seconds='60.000256' if duration_seconds=='60' else duration_seconds,
+            alignment='ceil_to_packet_group',padding_samples=256 if duration_seconds=='60' else 0)
     if qths1_only:
         # An existing four-host operator may be reused without involving qths2.
         operator['receivers'].pop('qths2',None)
         operator['endpoints'].pop('qths2',None)
-    duration=dict(requested_seconds=duration_seconds,
-        effective_seconds='60.000256' if duration_seconds=='60' else duration_seconds,
-        alignment='ceil_to_packet_group',padding_samples=256 if duration_seconds=='60' else 0)
-    input_options=dict(qths1_only=qths1_only,duration_seconds=duration['effective_seconds'])
+    input_options=dict(qths1_only=qths1_only,duration_seconds=duration['effective_seconds'],experiment=experiment)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     first = validate_operator(operator, now, receivers)
     selection=normal_repetition_selection(normal_repetitions)
@@ -338,7 +389,8 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
         raise ValueError('Phase0 identity mismatch')
     evidence = _read_json(phase0)
     campaign_root = Path(operator['campaign_root'])
-    observed_inventory = inventory(evidence, operator, receivers)
+    observed_inventory = inventory(evidence, operator, receivers,experiment=experiment)
+    links=observed_links(evidence,receivers) if experiment is not None else None
     validation_document, validation_profiles = inputs('p3-inventory-validation',
         first.strftime(UTC_FORMAT), campaign_root, evidence, **input_options)
     validate_layout(validation_document, validation_profiles, observed_inventory)
@@ -372,13 +424,18 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
             if host in receivers:
                 for name in ('runs', 'logs'):
                     (directory / name).mkdir(mode=0o700)
-        cases=('all_ready',) if qths1_only or normal_only else P3_CASES
+        normal_campaign=qths1_only or normal_only or experiment is not None
+        cases=('all_ready',) if normal_campaign else P3_CASES
         suite = dict(schema_version=2, campaign_id=P3_CAMPAIGN, required_cases=list(cases),
             suite_id=P3_QTHS1_NT_SUITE if qths1_only else P3_NORMAL_NT_SUITE if normal_only else P3_NT_SUITE,
             identity=operator['identity'],
             endpoints=operator['endpoints'], fixture_endpoints=operator['endpoints'],
             ssh_path=operator['ssh_path'], transport_timeout_seconds=60,
             poll_interval_seconds=.1, case_timeout_seconds=3600, cleanup_timeout_seconds=120, cases=[])
+        if experiment is not None:
+            suite.update(schema_version=3,campaign_id=EXPERIMENT_CAMPAIGN,suite_id=experiment['experiment_id'],
+                experiment_sha256=_digest(experiment),phase0_sha256=operator['phase0_sha256'],links=links,
+                first_utc_start=first.strftime(UTC_FORMAT),normal_repetitions=selection)
         peers = {}
         hosts = {}
         for host in receivers:
@@ -391,7 +448,7 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
                     drain_timeout_seconds=30, poll_interval_seconds=.1,
                     processed_output_proof=True,unpack_payload_storage='direct-compute-ring',
                     unpack_copy_mode='non-temporal',fault=[]))
-            if qths1_only or normal_only:
+            if normal_campaign:
                 hosts[host]['runtime']['kind']='pipeline'
                 del hosts[host]['runtime']['fault']
         for host in SENDERS:
@@ -404,6 +461,7 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
             for repetition in range(1, 4):
                 run_id = 'p3-' + name.replace('_', '-') + '-' + str(repetition)
                 if qths1_only:run_id='p3-qths1-60s-'+name.replace('_','-')+'-'+str(repetition)
+                if experiment is not None:run_id=experiment['experiment_id']+'-all-ready-'+str(repetition)
                 relative = Path('inputs') / run_id
                 local = stage / relative
                 local.mkdir(parents=True, mode=0o700)
@@ -413,7 +471,8 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
                 write(local / 'deployments.json', deployments)
                 write(local / 'inventory.json', observed_inventory)
                 # The deterministic payload's leading F8 is byte-identical to F15's.
-                write_weight_fixture(local / 'weights.npy', (document['channels']['nchan'], 1, 125, 2, 2), '|i1')
+                write_weight_fixture(local / 'weights.npy', (document['channels']['nchan'], 1,
+                    len(document['observation']['station_ids']), 2, 2), '|i1')
                 (local / 'packet_formats').mkdir()
                 shutil.copyfile(ROOT / 'config/packet_formats/frontend.example-v1.json',
                                 local / 'packet_formats/frontend.example-v1.json')
@@ -421,6 +480,10 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
                                       inventory_path=local / 'inventory.json')
                 item = dict(run_id=run_id, bundle_path=str(campaign_root / relative / 'bundle'),
                             global_path=str(campaign_root / relative / 'bundle/global-observation.json'))
+                if experiment is not None:
+                    item['input_identities']=dict(bundle_sha256=_sha_file(local/'bundle/bundle.json'),
+                        bundle_manifest_sha256=_sha_file(local/'bundle/MANIFEST.sha256'),
+                        global_sha256=_sha_file(local/'bundle/global-observation.json'))
                 if name == 'prepare_rollback':
                     item['prepare_failure'] = dict(server_id='qths2', gpu_id=1, expected_error='BUNDLE_MANIFEST')
                 for destination_index, instance in enumerate(bundle['instances']):
@@ -439,7 +502,12 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
                             gpu_id=instance['gpu_id'], after_running_seconds=1, role='gpu'))
                     for sender_index, sender in enumerate(SENDERS):
                         config_relative = relative / ('sender-' + sender + '-' + str(destination_index) + '.json')
-                        write(stage / config_relative, sender_config(document, instance, sender_index, destination_index, evidence))
+                        if experiment is None:
+                            write(stage / config_relative, sender_config(document, instance, sender_index, destination_index, evidence))
+                        else:
+                            assignment=dict(instance['assignment'],deployment=experiment['assignments'][destination_index]['deployment'])
+                            cfg=experiment_sender(document['observation'],assignment,sender_index,destination_index,links)
+                            write(stage / config_relative,cfg,serialize=experiment_sender_bytes)
                         peers[sender]['jobs'].append(dict(binding, config_path=str(campaign_root / config_relative),
                             config_sha256=_sha_file(stage / config_relative)))
                 case['repetitions'].append(item)
@@ -449,7 +517,10 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
             # Target-host canonicalization is not portable artifact serialization.
             validate_deployment(copy.deepcopy(deployment))
             write(stage / 'hosts' / (host+'.json'), deployment)
-            for instance in deployment['instances'][:2]:
+            installed=[]
+            for instance in deployment['instances']:
+                if instance['gpu_id'] in installed:continue
+                installed.append(instance['gpu_id'])
                 command = {key: instance[key] for key in
                     ('run_id', 'bundle_id', 'server_id', 'gpu_id', 'observation_sha256')}
                 command.update(operation='status', action_id='p3-precheck-'+host+'-gpu'+str(instance['gpu_id']),
@@ -462,7 +533,7 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
         for host, config in peers.items():
             write(stage / 'peers' / (host+'.json'), config)
         entry = str(Path(operator['source_root']) / 'tests/fixtures/multiserver_acceptance_peer.py')
-        host_entry = str(Path(operator['source_root']) / 'scripts/multiserver_host.py') if qths1_only or normal_only else entry
+        host_entry = str(Path(operator['source_root']) / 'scripts/multiserver_host.py') if normal_campaign else entry
         suite['endpoints'] = {host: dict(operator['endpoints'][host], host_entrypoint=host_entry,
             deployment_path=str(campaign_root / 'hosts' / (host+'.json'))) for host in receivers}
         suite['fixture_endpoints'] = {host: dict(operator['endpoints'][host], host_entrypoint=entry,
@@ -476,11 +547,22 @@ def generate_campaign(operator, output, *, now=None, normal_repetitions=None,
             environment_evidence=dict(path=str(phase0),sha256=operator['phase0_sha256']),
             range_basis='expected_relative_original_sample_axis_not_measured_progress')
         if normal_repetitions is not None:expected['normal_repetitions']=selection
+        if experiment is not None:
+            expected['experiment_sha256']=suite['experiment_sha256']
+            expected['normal_repetitions']=selection
+            for row in expected['instances'].values():
+                # Keep the readable Gbps field but round in integer bps before converting to JSON numbers.
+                row['sender_target_gbps']=[experiment_target_bps(row['record_bytes'],len(shard),experiment['sample_interval_ps'])/10**9
+                    for shard in station_shards(document)]
         expected['utc_windows'] = [dict(run_id=item['run_id'],
             begin=(first+datetime.timedelta(seconds=i*operator['slot_seconds'])).strftime(UTC_FORMAT),
             end_exclusive=(first+datetime.timedelta(seconds=i*operator['slot_seconds'])+
                 datetime.timedelta(microseconds=int(Decimal(duration['effective_seconds'])*1000000))).isoformat().replace('+00:00','Z'))
             for i,item in enumerate(item for case in suite['cases'] for item in case['repetitions'])]
+        if experiment is not None:
+            for window in expected['utc_windows']:
+                window['end_exclusive']=experiment_window_end(datetime.datetime.strptime(window['begin'],UTC_FORMAT),
+                    duration['effective_seconds'])
         write(stage / 'expectations.json', expected)
         _publish_exclusive(stage, output)
         stage = None
@@ -495,13 +577,14 @@ def main():
     parser.add_argument('--output', required=True)
     parser.add_argument('--qths1-only',action='store_true',help='only qths1 GPU0/1, three normal runs, no fault cases')
     parser.add_argument('--normal-only',action='store_true',help='four instances, three normal runs only, no fault inputs')
-    parser.add_argument('--duration-seconds',choices=('60','16.777728'),default='60',
+    parser.add_argument('--experiment',help='one normal-campaign experiment JSON; replaces the legacy shape/duration flags')
+    parser.add_argument('--duration-seconds',choices=('60','16.777728'),
         help='nominal seconds; 60 rounds up to 60.000256 for whole packet groups; legacy duration is four-instance only')
     parser.add_argument('--normal-repetitions',nargs='+',type=int,choices=(1,2,3),
         help='first_utc_start applies to the first selected normal repetition')
     args = parser.parse_args()
     generate_campaign(_read_json(args.operator), args.output,normal_repetitions=args.normal_repetitions,
-        qths1_only=args.qths1_only,normal_only=args.normal_only,duration_seconds=args.duration_seconds)
+        qths1_only=args.qths1_only,normal_only=args.normal_only,duration_seconds=args.duration_seconds,experiment=args.experiment)
 
 
 if __name__ == '__main__':

@@ -270,7 +270,11 @@ Missing/skipped/duplicate evidence never PASS. `--normal-only` selects all_ready
 reports `scope=NORMAL_ONLY`, `full_campaign_complete=false` and other cases NOT_RUN;
 it never certifies full acceptance. Selection/mode bindings must remain unchanged
 on `--resume`. A qths1-only generated suite requires normal-only execution.
-For new four-instance normal runs, fixture `--normal-only` emits the distinct
+For normal observations with a changed rate, channel allocation or GPU count, use
+the [experiment JSON entry in the testing guide](../../tests/README.md#多实例控制与验收).
+Its participant list is the test expectation; the historic deployments below are
+regression profiles, not restrictions on normal observations.
+For the frozen four-instance geometry, fixture `--normal-only` emits the distinct
 `p3-four-instance-30g-a125-direct-nt-normal-v1` suite with only all_ready3,
 production pipeline endpoints and no fault configuration. Runner `--normal-only`
 is mandatory for that subset; default generation still emits all six cases.

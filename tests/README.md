@@ -118,7 +118,31 @@ capability receiver须记录 `readelf -d`、干净环境 `ldd` 及实际启动�
 仅 `LD_LIBRARY_PATH` 不足以证明secure-exec可用；不改全局ldconfig或sudo绕过。
 
 以下由服务器测试任务在HF执行；`OPERATOR_JSON`、`CAMPAIGN_ROOT`、`RESULT_ROOT`
-须为已核对的绝对路径，后两者为新目录。完整四实例六场景（18轮）入口如下，
+须为已核对的绝对路径，后两者为新目录。
+
+**换速率、频道数或 GPU 数的正常观测**使用同一个实验入口。复制
+[4+4 回归输入](../config/testing/multiserver-qths1-4plus4-v1.json)，只编辑实验 JSON；
+`OPERATOR_JSON` 单独提供现场主机、二进制身份和本次开始时间，不用它重复填写实验几何。
+发送端与接收端配置均由工具生成，不要手改生成的 `sender-*.json`、bundle 或 `suite.json`。
+
+- `assignments` 中每项对应一张 GPU；按顺序分配连续频道，当前观测协议要求各实例的频道数最多相差 1。至少两个站，两个发送端各模拟一部分站，所有实例均接收全部站。GPU、CPU/NUMA、端口和 ring key 必须与现场资源匹配；换到新机器时，还要确认 CUDA 的设备编号对应资源清单中的物理卡，不能只凭两者都叫 GPU0 判定。
+- 实时观测不是给收发两端各填一个 Gb/s。速率来自 Station 数、各实例频道数和采样间隔。保留每频道 1 MHz 时，改站数或频道数；只增加 GPU、重新切分同一批频道，不会增加总信号数据率。若改采样间隔，现有数据头要求每秒采样数和每实例积分后的输出字节率均为整数。
+- `receiver_wr_num` 是显式接收队列深度。原基线值为 1024；若用很少的站做低速实验，当前每 block 有 `32 × 站数` 条记录，WR 不能大于它，也不能小于 poll 批量 32。例如 4 站可在 JSON 中指定 WR=64，不会自动降档。
+- 原 4+4：125 站、每路 4 频道，每路信号 **8 Gb/s**、含 VDIF 头的 UDP 数据 **8.0625 Gb/s**。改为 8+7 后，信号总量为 **30 Gb/s**，两路 UDP 目标分别为 **16.0625、14.0625 Gb/s**。这只是配置举例，不是该速率已通过。沿用原环大小时，8 和 7 频道均超过原每实例 1 GiB 主机内存预留，需要在 JSON 中按现场容量调整；不会自动放宽 MTU、内存或 CPU 隔离门禁。
+
+先生成配置，按下述既有流程安装和预检，再把**同一份实验 JSON**交给验收端：
+
+```bash
+python3 -B tests/fixtures/multiserver_campaign_fixture.py --experiment "$EXPERIMENT_JSON" \
+  --operator "$OPERATOR_JSON" --output "$CAMPAIGN_ROOT"
+# 安装生成的目录，完成下述预检后：
+python3 -B scripts/multiserver_acceptance.py --experiment "$EXPERIMENT_JSON" \
+  --suite "$CAMPAIGN_ROOT/suite.json" --output "$RESULT_ROOT" --normal-only
+```
+
+生成时冻结输入；恢复时不能换实验。默认 3 轮，不加 warm-up 或 preparation。轮次间隔保持 120 秒，观测时长向上对齐到整包后不超过 90 秒，给清理和下一轮就绪留至少 30 秒。逐发送分片用实际 UDP 数据字节数和发送耗时验速，`rate_tolerance_ppm: 20000` 表示允许偏差 ±2%，可收紧；分片实测速率之和不是网卡线速。包数、GPU 输入输出、EOD 和清理仍须分别闭合。本入口覆盖 Power 正常观测，不代替故障场景或最大吞吐验收；历史 4+4 结果不需要重跑。
+
+**原完整四实例六场景（18轮）**仍保留原入口，
 路径/身份/时限契约见[控制指南](../docs/control/lifecycle.md)：
 
 ```bash

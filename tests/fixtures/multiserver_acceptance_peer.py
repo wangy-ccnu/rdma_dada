@@ -245,16 +245,29 @@ def validate_config(config):
     return config
 
 
+def needs_nt_evidence(context):
+    return 'experiment_sha256' in context or context.get('suite_id') in NT_SUITES
+
+
 def check_sender(config,context):
     validate_config(config)
     observation=context['observation']
     assignments={(i['server_id'],i['gpu_id']):i for i in context['assignments']}
     jobs=[j for j in config['jobs'] if j['run_id']==context['run_id']]
     if not jobs:raise ValueError('no preinstalled sender jobs for run')
+    planned=None
+    if 'experiment_sha256' in context:
+        rows=context['experiment_senders'][config['server_id']]
+        planned={(row['server_id'],row['gpu_id']):row for row in rows}
+        if len(jobs)!=len(planned) or {(j['server_id'],j['gpu_id']) for j in jobs}!=set(planned):
+            raise ValueError('installed sender destinations differ from experiment')
     result=[]
     for job in jobs:
         if set(job)!={'run_id','bundle_id','server_id','gpu_id','observation_sha256','config_path','config_sha256'}:
             raise ValueError('invalid trusted sender job')
+        expected=planned[(job['server_id'],job['gpu_id'])] if planned is not None else None
+        if expected is not None and any(job[k]!=expected[k] for k in ('observation_sha256','config_sha256')):
+            raise ValueError('installed sender config/observation identity differs from experiment')
         pin(job['config_path'],job['config_sha256'])
         cfg=read(job['config_path']);packet=cfg['packet'];schedule=cfg['time']
         assignment=assignments[(job['server_id'],job['gpu_id'])]
@@ -280,7 +293,8 @@ def check_sender(config,context):
             raise ValueError('sender allocation/schedule mismatch')
         record_bytes=packet['nsamp_per_packet']*packet['nchan']*packet['npol']*2+32
         minimum_bits=Decimal(record_bytes*schedule['group_count']*len(stations)*8)
-        rate=Decimal(str(cfg['transmit']['target_gbps']))*10**9
+        rate=(Decimal(expected['target_bps']) if expected is not None else
+              Decimal(str(cfg['transmit']['target_gbps']))*10**9)
         if not rate.is_finite() or rate<=0 or rate*Decimal(str(observation['duration_seconds']))<minimum_bits:
             raise ValueError('paced sender budget exceeds original data interval')
         result.append(dict(job=job,config=cfg,stations=stations,
@@ -295,13 +309,25 @@ def check(config,context):
         return dict(supported=True,reason=None,coverage=[dict(server_id=j['job']['server_id'],
             gpu_id=j['job']['gpu_id'],station_ids=j['stations'],config_sha256=j['job']['config_sha256']) for j in jobs])
     host=load_deployment(config['host_deployment_path'])
-    if context.get('suite_id') in NT_SUITES:
+    if needs_nt_evidence(context):
         if (host['runtime'].get('unpack_payload_storage')!='direct-compute-ring' or
                 host['runtime'].get('unpack_copy_mode')!='non-temporal'):
             raise ValueError('NT campaign requires trusted direct/NT runtime selectors')
     installed=[i for i in host['instances'] if i['run_id']==context['run_id']]
     if not installed or any(i['bundle_id']!=context['bundle_id'] for i in installed):
         raise ValueError('receiver installed binding mismatch')
+    if 'experiment_sha256' in context:
+        validate_config(config)
+        expected={i['gpu_id']:i['observation_sha256'] for i in context['receiver_bindings']
+                  if i['server_id']==config['server_id']}
+        if (host['runtime']['kind']!='pipeline' or len(installed)!=len(expected) or
+                any(i['server_id']!=config['server_id'] or expected.get(i['gpu_id'])!=i['observation_sha256']
+                    for i in installed)):
+            raise ValueError('installed receiver identities differ from experiment')
+        for root in {Path(i['bundle_path']) for i in installed}:
+            if sha(root/'MANIFEST.sha256')!=context['bundle_manifest_sha256']:
+                raise ValueError('receiver bundle manifest differs from experiment')
+            _manifest(root)
     if context['case']=='runtime_failure':
         if host['runtime']['kind'] not in ('pipeline','pipeline-fixture'):
             return dict(supported=False,reason='worker runtime failure needs trusted same-daemon retained handles')
@@ -627,7 +653,8 @@ def receiver_collect(config,context,cleanup=False):
                 process=read(path)
                 if process['owner']==owner:
                     processes.append(process)
-                    if process['role'] in ('unpack','gpu') and context.get('suite_id') in NT_SUITES:
+                    evidence_roles=('receiver','unpack','gpu') if 'experiment_sha256' in context else ('unpack','gpu')
+                    if process['role'] in evidence_roles and needs_nt_evidence(context):
                         artifact=dict(path=str(path),sha256=sha(path))
                         process_artifacts[process['role']+'.argv']=artifact
                         artifacts.append(artifact)
@@ -639,13 +666,14 @@ def receiver_collect(config,context,cleanup=False):
                 prepare_count=sum(a['command']['operation']=='prepare' for a in actions),
                 start_count=sum(a['command']['operation']=='start' for a in actions)))
             directory=Path(record['resources']['run_dir'])
-            if context.get('suite_id') in NT_SUITES and not cleanup:
+            if needs_nt_evidence(context) and not cleanup:
                 evidence=dict(owner=owner,processes=processes,ipc=host['runtime']['ipc'],
                     final_complete=snapshot['state']=='COMPLETED',artifacts=process_artifacts)
                 names={'unpack.ready':'unpack_ready','unpack.result':'unpack_result',
                     'gpu.result':'gpu_result','gpu.metrics':'gpu_metrics','memory-budget.json':'memory_budget',
                     'live-memory.json':'live_memory',
                     'compiled/validation_report.json':'validation_report','compiled/ring_plan.json':'ring_plan'}
+                if 'experiment_sha256' in context:names['receiver.result']='receiver_result'
                 for name,field in names.items():
                     path=directory/name
                     evidence[field]=read(path) if path.exists() else None
@@ -655,6 +683,14 @@ def receiver_collect(config,context,cleanup=False):
                 report=evidence['validation_report']
                 evidence['ids']={k:report[k] for k in ('config_id','geometry_id')} if report else None
                 evidence['rings']=evidence.pop('ring_plan')['rings'] if evidence['ring_plan'] else None
+                if 'experiment_sha256' in context and evidence['final_complete']:
+                    name='compiled/resolved_observation.json';path=directory/name
+                    plan=read(path);source=_decode(plan['source_json'].encode('utf-8'))
+                    evidence['resolved_receiver']=dict(config_id=plan['config_id'],geometry_id=plan['geometry_id'],
+                        observation=source['observation'],receiver=source['receiver'],
+                        samples_per_packet=source['wire']['samples_per_packet'])
+                    artifact=dict(path=str(path),sha256=sha(path))
+                    evidence['artifacts'][name]=artifact;artifacts.append(artifact)
                 launches[-1]['runtime_evidence']=evidence
             if context['case']=='runtime_failure':
                 launches[-1].update(claim=record,processes=processes)

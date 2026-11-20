@@ -693,6 +693,141 @@ class Qths1CampaignTest(unittest.TestCase):
         self.assertEqual(document['observation']['duration_seconds'],'60.000256')
         self.assertEqual([a['nchan'] for a in document['assignments']],[4,4,4,3])
 
+    def experiment(self):
+        return json.loads((ROOT/'config/testing/multiserver-qths1-4plus4-v1.json').read_text())
+
+    def test_experiment_replays_4plus4_and_requires_the_original_input_on_resume(self):
+        from scripts.multiserver_acceptance import AcceptanceRunner
+        experiment=self.experiment()
+        self.generate(experiment=experiment)
+        suite=load_suite(self.output/'suite.json')
+        self.assertEqual(suite['schema_version'],3)
+        self.assertEqual(set(suite['endpoints']),{'qths1'})
+        self.assertFalse((self.output/'hosts/qths2.json').exists())
+        runner=AcceptanceRunner(suite,self.root/'results',normal_only=True,experiment=experiment)
+        runner._preflight()
+        self.assertEqual(len(runner.inputs),3)
+        item=suite['cases'][0]['repetitions'][0]
+        run=runner.inputs[item['run_id']]
+        self.assertEqual(run['duration'],dict(requested_seconds='60',effective_seconds='60.000256',
+            alignment='ceil_to_packet_group',padding_samples=256))
+        self.assertEqual([(a['first_channel_id'],a['nchan']) for a in run['global_document']['assignments']],[(100,4),(104,4)])
+        expected=json.loads((self.output/'expectations.json').read_text())['instances']['4']
+        self.assertEqual(expected['sender_target_gbps'],[4.0635,3.999])
+        self.assertEqual(expected['total_output_bytes'],15000064)
+        result=runner.output/item['run_id'];result.mkdir(parents=True)
+        (result/'inputs.json').write_text(json.dumps(run))
+        changed=copy.deepcopy(experiment);changed['sample_interval_ps']=1000001
+        with self.assertRaisesRegex(ValueError,'experiment'):
+            AcceptanceRunner(suite,runner.output,normal_only=True,resume=True,experiment=changed)
+        with self.assertRaisesRegex(ValueError,'experiment'):
+            AcceptanceRunner(suite,runner.output,normal_only=True,resume=True)
+        gpu=Path(item['global_path']);doc=json.loads(gpu.read_text());doc['observation']['station_ids'].pop()
+        gpu.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError,'identity|experiment'):
+            AcceptanceRunner(suite,runner.output,normal_only=True,resume=True,experiment=experiment)._preflight()
+
+    def test_experiment_resume_rejects_tampered_finished_result_before_loading_cached_inputs(self):
+        from scripts.multiserver_acceptance import AcceptanceRunner
+        experiment=self.experiment();self.generate(experiment=experiment)
+        suite=load_suite(self.output/'suite.json');output=self.root/'results'
+        run=suite['cases'][0]['repetitions'][0]['run_id'];result=output/run/'result.json'
+        result.parent.mkdir(parents=True);result.write_text('{"TEST_RESULT":"PASS"}')
+        (output/'summary-1.json').write_text(json.dumps(dict(runs=[dict(run_id=run,
+            evidence_path=run+'/result.json',evidence_sha256=hashlib.sha256(result.read_bytes()).hexdigest())])))
+        result.write_text('{"TEST_RESULT":"INCOMPLETE"}')
+        with self.assertRaisesRegex(ValueError,'evidence SHA256'):
+            AcceptanceRunner(suite,output,normal_only=True,resume=True,experiment=experiment)._preflight()
+
+    def test_experiment_adjusts_receiver_queue_for_four_stations_without_other_changes(self):
+        from scripts.multiserver_acceptance import AcceptanceRunner
+        experiment=self.experiment();experiment.update(station_ids=[10,12,15,18],receiver_wr_num=64)
+        self.generate(experiment=experiment)
+        runner=AcceptanceRunner(self.output/'suite.json',self.root/'results',normal_only=True,experiment=experiment)
+        runner._preflight()
+        inputs=next(iter(runner.inputs.values()))
+        self.assertEqual([i['deployment']['execution']['receiver_wr_num'] for i in inputs['bundle']['instances']],[64,64])
+        self.assertEqual([r['target_bps'] for r in inputs['experiment_senders']['qtpulsar1']],[129000000,129000000])
+
+    def test_experiment_changes_gpu_count_channel_width_and_cadence_with_one_input(self):
+        from scripts.multiserver_acceptance import AcceptanceRunner
+        experiment=self.experiment();experiment.update(sample_interval_ps=800000,duration_seconds='60.0005')
+        placements=experiment['assignments']
+        for item,nchan in zip(placements,(8,7)):
+            item['nchan']=nchan
+            item['deployment']['reservation']['host_ram_bytes']=2*1024**3
+        third=copy.deepcopy(placements[0]);third.update(server_id='qths2',nchan=7)
+        placements.append(third)
+        self.generate(experiment=experiment)
+        suite=load_suite(self.output/'suite.json')
+        runner=AcceptanceRunner(suite,self.root/'results',normal_only=True,experiment=experiment)
+        runner._preflight()
+        item=suite['cases'][0]['repetitions'][0]
+        run=runner.inputs[item['run_id']]
+        self.assertEqual(run['duration']['effective_seconds'],'60.0006656')
+        self.assertEqual([(a['server_id'],a['gpu_id'],a['first_channel_id'],a['nchan'])
+            for a in run['global_document']['assignments']],[('qths1',0,100,8),('qths1',1,108,7),('qths2',0,115,7)])
+        sender=Path(item['bundle_path']).parent/'sender-qtpulsar1-0.json'
+        sender_bytes=sender.read_bytes();cfg=json.loads(sender_bytes)
+        self.assertEqual(cfg['packet']['sample_interval_ps'],'800000')
+        self.assertEqual(cfg['packet']['nchan'],8)
+        self.assertIn(b'"target_gbps":10.119375',sender_bytes)
+        self.assertEqual(cfg['time']['group_count'],146486)
+        self.assertEqual(cfg['destination'],dict(ip='174.0.1.111',port=10000,path_mtu=9000))
+        expected=json.loads((self.output/'expectations.json').read_text())
+        self.assertEqual(expected['instances']['8']['record_bytes'],8224)
+        self.assertEqual(expected['utc_windows'][0]['end_exclusive'],'2030-01-01T00:03:00.0006656Z')
+
+    def test_experiment_rejects_incompatible_native_cadence_or_schedule_without_lifecycle_headroom(self):
+        for field,value,error in (('sample_interval_ps',1000001,'cadence'),
+                                  ('sample_interval_ps',512000,'MEAN128'),
+                                  ('duration_seconds','119.999488','30s')):
+            experiment=self.experiment();experiment[field]=value
+            with self.subTest(field=field,value=value),self.assertRaisesRegex(ValueError,error):
+                self.generate(experiment=experiment)
+            self.assertFalse(self.output.exists())
+
+    def test_experiment_rejects_unknown_gpu_oversized_packet_and_underreserved_memory(self):
+        for name,field,value,error in (
+            ('gpu','gpu_id',10,'GPU'),('mtu','nchan',9,'MTU'),('memory','nchan',8,'memory')
+        ):
+            experiment=self.experiment();experiment['assignments'][0][field]=value
+            with self.subTest(name=name),self.assertRaisesRegex(ValueError,error):
+                self.generate(experiment=experiment)
+            self.assertFalse(self.output.exists())
+
+    def test_single_gpu_experiment_checks_sender_and_receiver_against_frozen_plan(self):
+        from scripts.multiserver_acceptance import AcceptanceRunner
+        experiment=self.experiment();experiment['assignments']=experiment['assignments'][1:]
+        self.generate(experiment=experiment)
+        suite=load_suite(self.output/'suite.json');item=suite['cases'][0]['repetitions'][0]
+        runner=AcceptanceRunner(suite,self.root/'results',normal_only=True,experiment=experiment)
+        runner._preflight();run=runner.inputs[item['run_id']];document=run['global_document'];bundle=run['bundle']
+        self.assertEqual([p.name for p in (self.output/'precheck').glob('*.json')],['qths1-gpu1.json'])
+        context=dict(identity=suite['identity'],suite_id=suite['suite_id'],run_id=item['run_id'],case='all_ready',
+            bundle_id=bundle['bundle_id'],observation=document['observation'],assignments=document['assignments'],
+            samples_per_packet=512,bundle_manifest_sha256=run['input_identities']['bundle_manifest_sha256'],
+            destinations=[dict(server_id=i['server_id'],gpu_id=i['gpu_id'],match=i['deployment']['flow']['match'])
+                          for i in bundle['instances']],experiment_sha256=suite['experiment_sha256'],
+            experiment_senders=run['experiment_senders'],receiver_bindings=[
+                {k:i[k] for k in ('server_id','gpu_id','observation_sha256')} for i in bundle['instances']])
+        spec=importlib.util.spec_from_file_location('p3_peer', ROOT/'tests/fixtures/multiserver_acceptance_peer.py')
+        peer=importlib.util.module_from_spec(spec);spec.loader.exec_module(peer)
+        transmitter=json.loads((self.output/'peers/qtpulsar1.json').read_text())
+        self.assertEqual(len(peer.check_sender(transmitter,context)),1)
+        receiver=json.loads((self.output/'peers/qths1.json').read_text())
+        self.assertEqual(peer.check(receiver,context)['receiver_instances'],[['qths1',1]])
+        path=Path(transmitter['jobs'][0]['config_path']);sender_config=json.loads(path.read_text());orig_bytes=path.read_bytes()
+        for field,mutation in (('source',dict(port=41500)),('transmit',dict(target_gbps=8))):
+            bad=copy.deepcopy(transmitter);cfg=copy.deepcopy(sender_config);cfg[field].update(mutation)
+            path.write_text(json.dumps(cfg));bad['jobs'][0]['config_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
+            with self.subTest(field=field),self.assertRaises(ValueError):peer.check_sender(bad,context)
+        path.write_bytes(orig_bytes)
+        path=Path(receiver['host_deployment_path']);deployment=json.loads(path.read_text())
+        deployment['instances'][0]['observation_sha256']='1'*64
+        path.write_text(json.dumps(deployment));receiver['host_deployment_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaises(ValueError):peer.check(receiver,context)
+
 
 if __name__ == '__main__':
     unittest.main()
