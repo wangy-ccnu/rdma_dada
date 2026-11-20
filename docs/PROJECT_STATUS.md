@@ -18,6 +18,22 @@ NT unpack 的参数、计数、限制与权威结果路径统一见
 论文结果索引在 `codex/pipeline-architecture` 的 `docs/results/` 维护，
 本分支不复制该索引；单实例诊断runner和必要基线仍保留供对照测试使用。
 
+HF结果按类别实际保存于 `/home/user/wy/test-results/`；历史路径到现址的唯一定位表为
+`/home/user/wy/test-results/locations.json`，按最长旧路径前缀查询，并非自动跳转。
+
+## qths2 unpack：直写与NT对照（论文查询入口）
+
+[精简机器可读对比](control/evidence/unpack-copy-comparison-20261029.json)保存三组各三轮的
+计数、耗时、模式、源码/二进制身份、本地/HF suite路径及原始manifest/run/evidence哈希。
+
+边界为senders → RDMA → raw → unpack → compute → dbnull，不含GPU或落盘。
+
+| 组别 | 路径 | 第1轮缺包率 | 第2轮 | 第3轮 | 结果/清理 |
+| --- | --- | ---: | ---: | ---: | --- |
+| A | window-copy + memcpy | 83.6877% | 83.7111% | 82.8049% | 三轮PERFORMANCE_FAIL / PASS |
+| B | direct-compute-ring + memcpy | 8.0173% | 8.0296% | 8.1264% | 三轮PERFORMANCE_FAIL / PASS |
+| C | direct-compute-ring + non-temporal | 0% | 0% | 0% | 三轮PASS / PASS |
+
 ## 最近数据流结果
 
 2026-10-27三组对照均为名义60s×3（整包对齐60.000256s），无warm-up/preparation。

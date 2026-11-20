@@ -1,0 +1,401 @@
+{
+  "schema_version": 1,
+  "evidence_id": "qths2-unpack-copy-comparison-20261029",
+  "campaign": "30 Gb/s test",
+  "boundary": "senders -> RDMA -> raw ring -> unpack -> compute ring -> dada_dbnull; no GPU or disk",
+  "measurement_result": "COMPLETE",
+  "acceptance_by_group": {
+    "A": "PERFORMANCE_FAIL",
+    "B": "PERFORMANCE_FAIL",
+    "C": "PASS"
+  },
+  "cleanup_result": "PASS",
+  "branch": "codex/multi-server-observation",
+  "coordinator_thread_id": "01a090fd-55d8-7b83-9ea1-1a53eaa1b952",
+  "full_report": {
+    "local_path": "/Users/ywang/WorkFile/code/rdma_dada/.worktrees/multi-server-observation/.staging/unpack-copy-comparison-20261029/result.json",
+    "sha256": "f607bc6f6deb4c4525172bfad3142cdc0f7cdd2453b198978b607be2d4e22017"
+  },
+  "product": {
+    "source_freeze_sha256": "df7c87603a0adc244a886fc8dc2af252f1efeccc814e75579f362d5a49d4ee7f",
+    "build": "/home/user/wy/build-unpack-nt-copy-20261026",
+    "worker_sha256": "bdbbf9879b93a834401bd986ef8eb6f8d37adfc79045e0f7178ffce73b7e4fd1",
+    "receiver_sha256": "3f335a3c7406ea4b71c487ee3ad5b460414ea8b20a13eb0a6c1e4c4ab0f9f40f",
+    "compiler_sha256": "aade17f0675ab1c0baf68b3c007725e410a6f13869a7689b13de3d9281ec8823",
+    "sender_build": "/home/user/wy/build-sender-staged-ablation-20260829",
+    "sender_sha256": "c804811ccf1cbdfaf348940f42abda1239dd8629bb469920638399fa714bb821"
+  },
+  "AB_harness_manifest_sha256": "5bbaed20de25bfb0b1566d4d0eb54b5e45902304e1912087a4b4e473230d2681",
+  "AB_runner_sha256": "7d2422820b7e8d7df9800ff6670319e8f63407788aa159aa2ae803110672b379",
+  "common": {
+    "request_gbps": 30.2505,
+    "request_duration_seconds": 60,
+    "effective_formal_duration_seconds": 59.99616,
+    "formal_groups": 117180,
+    "preparation_groups": 1953,
+    "all_sender_records": 55873377,
+    "formal_records": 54957420,
+    "record_bytes": 4128,
+    "payload_bytes_per_record": 4096,
+    "raw_ring": {
+      "key": "00d2",
+      "blocks": 16,
+      "block_bytes": 50336832
+    },
+    "compute_ring": {
+      "key": "00d4",
+      "blocks": 48,
+      "block_bytes": 49946624
+    },
+    "logical_window": {
+      "blocks": 33,
+      "groups": 858,
+      "payload_bytes": 1648238592
+    },
+    "reorder_horizon_groups": 416,
+    "missing_wait_ms": 200,
+    "station_skew_reserve_ms": 200,
+    "receiver_cpu": 13,
+    "worker_cpu_list": [
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "sink_cpu": 20,
+    "numa_node": 1,
+    "poll_batch": 32,
+    "recv_wr_num": 1024,
+    "source_ports": [
+      45871,
+      55871
+    ],
+    "batch_packets": 16,
+    "preparation_seconds": 1,
+    "receiver_host": "qths2",
+    "stations": 469,
+    "channels": 4,
+    "polarizations": 1,
+    "sample_rate_per_channel_hz": 1000000,
+    "samples_per_record": 512,
+    "samples_per_compute_block": 13312,
+    "warmup_count": 0,
+    "measured_count_per_group": 3,
+    "parser_worker_cpus": [
+      15,
+      16,
+      17,
+      18
+    ],
+    "coordinator_cpu": 14,
+    "async_writer_cpu_A_only": 19
+  },
+  "definitions": {
+    "missing_fraction": "missing_station_packets / 54957420; formal observation only, excludes preparation",
+    "sender_rate": "sum of measured sender actual payload rates; UDP datagram data rate, not physical line rate",
+    "timing": "stage_mean_ms contains per-run stage total_ns / samples / 1e6; retain raw timing_diagnostics for counts and totals",
+    "aggregation": "median across three per-run means or per-run percentiles; NOT pooled P50/P95",
+    "concurrency": "stage calls have different counts and overlap; do not add means or thread CPU times",
+    "output_bytes": "includes zero-filled missing data; emitted byte closure is not lossless input closure"
+  },
+  "groups": {
+    "A": {
+      "mode": "window-copy/memcpy",
+      "execution_date": "2026-10-29",
+      "local_suite": "/Users/ywang/WorkFile/code/rdma_dada/.worktrees/multi-server-observation/.staging/unpack-copy-comparison-20261029/A",
+      "remote_host": "HF",
+      "remote_suite": "/home/user/wy/task5-unpack-copy-comparison-20261029/A/A-window-copy-memcpy-30p2505Gbps-60s-20261029",
+      "manifest_sha256": "5df6229dcd532274aff3e7040db682ce8e67dc48f64ebbaad6de12e4342cbb85",
+      "summary_sha256": "bf32e517bb33c1a2db0abf841c70ad428e72c493340e95a8b1bd525663d6f26f",
+      "verified_manifest_entries": 19,
+      "runs": [
+        {
+          "run_id": "measured-01",
+          "test_result": "PERFORMANCE_FAIL",
+          "cleanup_result": "PASS",
+          "run_sha256": "66ec1ad425be13f402ba74a6aca96dd296b099ac3848f5b9505212ab0ee958e1",
+          "evidence_log_sha256": "fc7835db378fae35b6e99ead46337264abf6fab5cac48c5793d286d80ea33afb",
+          "sender_data_rate_gbps": 30.248563939,
+          "receiver_accepted": 9880789,
+          "formal_accepted": 8964832,
+          "formal_missing": 45992588,
+          "formal_missing_fraction": 0.8368767675047336,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 40.06,
+          "raw_service_p95_ms": 710.177988,
+          "stage_mean_ms": {
+            "parse_workers": 1.0808128643649815,
+            "copy_workers": 9.91006146548117,
+            "prepare_missing": 8.476002793876193,
+            "lease_wait": 38.87338660063898,
+            "writer_copy": 13.05898733814067,
+            "writer_commit": 0.00859797603727535
+          },
+          "valid_payload_copy_bytes": 36719951872,
+          "zero_fill_bytes": 188385640448,
+          "extra_writer_copy_bytes": 225105592320
+        },
+        {
+          "run_id": "measured-02",
+          "test_result": "PERFORMANCE_FAIL",
+          "cleanup_result": "PASS",
+          "run_sha256": "728f1e5528c9baeb18cec9f09992bc8ac059e11a813bff07d50be7e2c89a59f5",
+          "evidence_log_sha256": "987c012d3f309ad112f3c360bfa7be0b54dc919198913dc3a3bb96d61bfebfae",
+          "sender_data_rate_gbps": 30.248563939999997,
+          "receiver_accepted": 9867939,
+          "formal_accepted": 8951982,
+          "formal_missing": 46005438,
+          "formal_missing_fraction": 0.837110584885535,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 41.34,
+          "raw_service_p95_ms": 676.547658,
+          "stage_mean_ms": {
+            "parse_workers": 1.0911748098765433,
+            "copy_workers": 9.722683016494846,
+            "prepare_missing": 8.465307995340583,
+            "lease_wait": 36.937484952380956,
+            "writer_copy": 13.089883588639893,
+            "writer_commit": 0.009009490792101177
+          },
+          "valid_payload_copy_bytes": 36667318272,
+          "zero_fill_bytes": 188438274048,
+          "extra_writer_copy_bytes": 225105592320
+        },
+        {
+          "run_id": "measured-03",
+          "test_result": "PERFORMANCE_FAIL",
+          "cleanup_result": "PASS",
+          "run_sha256": "5719ee67528d5d082c9424cde4241c696354b43ea907c591e6b01bcb1806927f",
+          "evidence_log_sha256": "8c623efffccc14517c89325f306ff7c5266fa303b9e12a4259604c9f21a84f6f",
+          "sender_data_rate_gbps": 30.248563936,
+          "receiver_accepted": 10365922,
+          "formal_accepted": 9449965,
+          "formal_missing": 45507455,
+          "formal_missing_fraction": 0.8280493334657996,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 37.9,
+          "raw_service_p95_ms": 668.833685,
+          "stage_mean_ms": {
+            "parse_workers": 1.0695021022326674,
+            "copy_workers": 10.257271753061223,
+            "prepare_missing": 8.378843143554471,
+            "lease_wait": 54.50658175342466,
+            "writer_copy": 13.143455133570003,
+            "writer_commit": 0.008930402263146217
+          },
+          "valid_payload_copy_bytes": 38707056640,
+          "zero_fill_bytes": 186398535680,
+          "extra_writer_copy_bytes": 225105592320
+        }
+      ]
+    },
+    "B": {
+      "mode": "direct-compute-ring/memcpy",
+      "execution_date": "2026-10-29",
+      "local_suite": "/Users/ywang/WorkFile/code/rdma_dada/.worktrees/multi-server-observation/.staging/unpack-copy-comparison-20261029/B",
+      "remote_host": "HF",
+      "remote_suite": "/home/user/wy/task5-unpack-copy-comparison-20261029/B/B-direct-compute-ring-memcpy-30p2505Gbps-60s-20261029",
+      "manifest_sha256": "3f00e79af51f841d54c13549f378f38e895b3ca0f3e9598bbfa6e6e1a6b52f15",
+      "summary_sha256": "e4bf2d81ba3d8339e07f456308b9d2170ff561b5c76222729fb21fe2beff9489",
+      "verified_manifest_entries": 19,
+      "runs": [
+        {
+          "run_id": "measured-01",
+          "test_result": "PERFORMANCE_FAIL",
+          "cleanup_result": "PASS",
+          "run_sha256": "53ad4fcde3be0ae2c778a22817a4d5b33788f3d8d706d4991be1996bc7b7387b",
+          "evidence_log_sha256": "fcfa7ce919cb4cf09b6de4e7483d005cf43e3f8cf173c1f04f782b07efe70b8a",
+          "sender_data_rate_gbps": 30.248563939,
+          "receiver_accepted": 51467297,
+          "formal_accepted": 50551340,
+          "formal_missing": 4406080,
+          "formal_missing_fraction": 0.08017261363433728,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 13.4,
+          "raw_service_p95_ms": 14.31,
+          "stage_mean_ms": {
+            "parse_workers": 0.6447666083866382,
+            "copy_workers": 10.74068247784885,
+            "prepare_missing": 0.9364158524517417,
+            "direct_reserve": 0.003003633459063679,
+            "direct_publish": 0.005523405369425338
+          },
+          "valid_payload_copy_bytes": 207058288640,
+          "zero_fill_bytes": 18047303680,
+          "extra_writer_copy_bytes": 0
+        },
+        {
+          "run_id": "measured-02",
+          "test_result": "PERFORMANCE_FAIL",
+          "cleanup_result": "PASS",
+          "run_sha256": "fb8f20f13743f9b3a5d3ac83904c83f4bdbf2fc532ea152a5c038c877a27368b",
+          "evidence_log_sha256": "c097e723536b5ab310c36cb98e50960e9019779b14f8c5beea43c51574c426c2",
+          "sender_data_rate_gbps": 30.248563937999997,
+          "receiver_accepted": 51460496,
+          "formal_accepted": 50544539,
+          "formal_missing": 4412881,
+          "formal_missing_fraction": 0.08029636398506335,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 13.39,
+          "raw_service_p95_ms": 14.25,
+          "stage_mean_ms": {
+            "parse_workers": 0.6422900886045961,
+            "copy_workers": 10.732137085761668,
+            "prepare_missing": 0.9387741615265144,
+            "direct_reserve": 0.0031842695806523187,
+            "direct_publish": 0.00562815930774351
+          },
+          "valid_payload_copy_bytes": 207030431744,
+          "zero_fill_bytes": 18075160576,
+          "extra_writer_copy_bytes": 0
+        },
+        {
+          "run_id": "measured-03",
+          "test_result": "PERFORMANCE_FAIL",
+          "cleanup_result": "PASS",
+          "run_sha256": "0953fc578f395d681b3e5c33ed29cb8d806b2e805aea8f6cb4319a1ff4245352",
+          "evidence_log_sha256": "b19032743fa03a8aa145f434ded855e5ba2e962e4098f30405a2a9af1df784dc",
+          "sender_data_rate_gbps": 30.248563941999997,
+          "receiver_accepted": 51407296,
+          "formal_accepted": 50491339,
+          "formal_missing": 4466081,
+          "formal_missing_fraction": 0.08126438613748607,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 13.39,
+          "raw_service_p95_ms": 14.45,
+          "stage_mean_ms": {
+            "parse_workers": 0.6452460419829222,
+            "copy_workers": 10.731434143263757,
+            "prepare_missing": 0.9489511098291546,
+            "direct_reserve": 0.0030565988462391835,
+            "direct_publish": 0.005553538495673397
+          },
+          "valid_payload_copy_bytes": 206812524544,
+          "zero_fill_bytes": 18293067776,
+          "extra_writer_copy_bytes": 0
+        }
+      ]
+    },
+    "C": {
+      "mode": "direct-compute-ring/non-temporal",
+      "execution_date": "2026-10-26",
+      "local_suite": "/Users/ywang/.codex/worktrees/unpack-direct-compute-window/rdma_dada/.staging/nt-product-development-20261026/server-results/unpack-30.2505Gbps-60s-20261026T103504Z",
+      "remote_host": "HF",
+      "remote_suite": "/home/user/wy/task5-unpack-nt-copy-results-20261026/qths2/performance/unpack-30.2505Gbps-60s-20261026T103504Z",
+      "manifest_sha256": "53062da3929e725f6534c78e91ba24afce04bee1b862d9c3bfbe6a85dfa3db5b",
+      "summary_sha256": "6237e9323f7d85def493904c71940a1cad09c7e6f2a6e3bf44656a3f285fbcfe",
+      "verified_manifest_entries": 10,
+      "runs": [
+        {
+          "run_id": "measured-01",
+          "test_result": "PASS",
+          "cleanup_result": "PASS",
+          "run_sha256": "c07d6c1c905526c06960bc80ce994ff3934a9cf86bca964578309cd3217fd827",
+          "evidence_log_sha256": "4c3671e80695f0c48f142ff83a12dfe77fe6bddbfaf3c14a2a3883d2cc6ccee2",
+          "sender_data_rate_gbps": 30.248563933,
+          "receiver_accepted": 55873377,
+          "formal_accepted": 54957420,
+          "formal_missing": 0,
+          "formal_missing_fraction": 0,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 10.65,
+          "raw_service_p95_ms": 10.96,
+          "stage_mean_ms": {
+            "parse_workers": 0.656968758673358,
+            "copy_workers": 8.680097647174339,
+            "prepare_missing": 0.03792361615265143,
+            "direct_reserve": 0.0030147721322387397,
+            "direct_publish": 0.004195052584867983
+          },
+          "valid_payload_copy_bytes": 225105592320,
+          "zero_fill_bytes": 0,
+          "extra_writer_copy_bytes": 0
+        },
+        {
+          "run_id": "measured-02",
+          "test_result": "PASS",
+          "cleanup_result": "PASS",
+          "run_sha256": "3c6d1e4de058812a6d6286538d4538fa581d4de1b1e4966e4269a42af532b70f",
+          "evidence_log_sha256": "0a15e6912f87956112c0fb337227c7eb5d6cb13bd3860e3c2316e21d00116596",
+          "sender_data_rate_gbps": 30.248563933,
+          "receiver_accepted": 55873377,
+          "formal_accepted": 54957420,
+          "formal_missing": 0,
+          "formal_missing_fraction": 0,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 10.71,
+          "raw_service_p95_ms": 10.97,
+          "stage_mean_ms": {
+            "parse_workers": 0.6520270303294785,
+            "copy_workers": 8.667601833515166,
+            "prepare_missing": 0.03986704193476814,
+            "direct_reserve": 0.0032078293765254048,
+            "direct_publish": 0.004278861326824939
+          },
+          "valid_payload_copy_bytes": 225105592320,
+          "zero_fill_bytes": 0,
+          "extra_writer_copy_bytes": 0
+        },
+        {
+          "run_id": "measured-03",
+          "test_result": "PASS",
+          "cleanup_result": "PASS",
+          "run_sha256": "f56028ec37b7695fbaff04d18d4e539c775d6a9fd1d0a7541159b13b41bcef29",
+          "evidence_log_sha256": "36ac69dbf5eb0579272c86f5107028b51e8a4af9361ea4467c7163201d601370",
+          "sender_data_rate_gbps": 30.248563939,
+          "receiver_accepted": 55873377,
+          "formal_accepted": 54957420,
+          "formal_missing": 0,
+          "formal_missing_fraction": 0,
+          "emitted_blocks": 4507,
+          "emitted_bytes": 225105592320,
+          "raw_service_p50_ms": 10.7,
+          "raw_service_p95_ms": 10.97,
+          "stage_mean_ms": {
+            "parse_workers": 0.6564926194632338,
+            "copy_workers": 8.651640975998255,
+            "prepare_missing": 0.039773889505214106,
+            "direct_reserve": 0.0032024441979143555,
+            "direct_publish": 0.004337473041934768
+          },
+          "valid_payload_copy_bytes": 225105592320,
+          "zero_fill_bytes": 0,
+          "extra_writer_copy_bytes": 0
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "C retained 2026-10-26; A/B executed 2026-10-29, not simultaneous",
+    "harness source/version and evidence retention differ; product binary SHAs unchanged",
+    "observation_id/config_id/artifact SHA/compiler temporary path/experiment names differ",
+    "A to B changes the whole storage path, including removal of private payload buffer and asynchronous CPU19 writer; not an isolated memcpy-kernel comparison.",
+    "All groups use WR1024 and compute48. These results do not show WR1024 alone fixes qths2.",
+    "A receives much less useful data; comparing its copy mean directly to B does not establish memcpy bandwidth.",
+    "C eliminates observed formal-window loss in these three runs, not a general maximum-throughput or Full/GPU acceptance.",
+    "C sysfs rx_dropped delta=106 per run is retained separately; zero target-flow deficit does not mean all NIC counters are zero."
+  ],
+  "improvements": {
+    "A_to_B": {
+      "missing_percentage_points_reduction": 75.65804035196703,
+      "relative_missing_reduction_percent": 90.40523442603404,
+      "raw_service_p50_reduction_percent": 66.5751372940589,
+      "eliminated_writer_copy_bytes_per_run": 225105592320
+    },
+    "B_to_C": {
+      "missing_percentage_points_reduction": 8.029636398506334,
+      "copy_workers_mean_reduction_percent": 19.236944475723494,
+      "raw_service_p50_reduction_percent": 20.08961911874534
+    }
+  }
+}
