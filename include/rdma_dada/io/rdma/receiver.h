@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <string>
 
 struct ibv_pd;
 
@@ -58,6 +59,7 @@ class RoCEv2Dada {
         unsigned int poll_batch;
         int poll_cpu_id;
         bool debug_mode;
+        bool timing_diagnostics;
         char DAddr[64];
         char DMacAddr[64];
         char dst_port[64];
@@ -73,6 +75,8 @@ class RoCEv2Dada {
     int Start();
     int Stop();
     ReceiveStats GetReceiveStats() const;
+    // Mutable timing aggregates are read only after a successful thread join.
+    std::string GetTimingDiagnosticsJson() const;
 
   private:
     struct DirectReceiveState;

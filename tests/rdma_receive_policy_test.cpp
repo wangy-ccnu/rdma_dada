@@ -1,4 +1,5 @@
 #include "rdma_dada/io/rdma/receive_policy.h"
+#include "rdma_dada/io/rdma/receive_timing.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -209,9 +210,111 @@ void TestDirectRawOutstandingBlockOrder() {
            "direct raw drains outstanding ring blocks in order");
 }
 
+void TestReceiveTimingDiagnostics() {
+    namespace rdma = rdma_dada::io::rdma;
+    bool enabled = false;
+    Expect(!rdma::SelectReceiveTimingDiagnostics("other", &enabled) && !enabled,
+           "unknown diagnostics selectors are rejected");
+    Expect(rdma::SelectReceiveTimingDiagnostics("timing", &enabled) && enabled &&
+               !rdma::SelectReceiveTimingDiagnostics("timing", &enabled),
+           "timing is explicit and duplicate selectors are rejected");
+    rdma::ReceiveTiming disabled(false);
+    disabled.RecordRawAcquire(100, 200, true);
+    disabled.BeginProbe(200);
+    Expect(!disabled.PollProbeDue() && !disabled.Probe(300) &&
+               disabled.Json() == "{\"enabled\":false,\"available\":false}",
+           "disabled diagnostics never request a clock or expose zero measurements");
+    rdma::ReceiveTiming timing(true);
+    Expect(timing.RecordRawAcquire(100, 140, true) &&
+               timing.RecordRawAcquire(150, 170, false) &&
+               timing.BeginProbe(200), "raw calls and probe origin accept monotonic input");
+    Expect(!timing.BeginProbe(201), "duplicate begin cannot silently reset a live probe baseline");
+    Expect(timing.Json().find("\"origin_monotonic_raw_ns\":100,") != std::string::npos &&
+               timing.Json().find("\"probe_begin_monotonic_raw_ns\":200,") != std::string::npos &&
+               timing.Json().find("\"probe_end_monotonic_raw_ns\":0,") != std::string::npos &&
+               timing.Json().find("\"probe_finished\":false,") != std::string::npos,
+           "loop probe start differs from constructor origin and unfinished end is explicit");
+    for (unsigned i = 0; i < 1023; ++i)
+        Expect(!timing.PollProbeDue(), "clock probes do not run before 1024 polls");
+    Expect(timing.PollProbeDue(), "every 1024 polls requests one clock probe");
+    Expect(timing.RecordRawAcquire(210, 260, true) && timing.Probe(300),
+           "sample interval includes a raw acquisition");
+    Expect(timing.raw_acquire.samples == 2 && timing.raw_acquire.total_ns == 90 &&
+               timing.raw_acquire.max_ns == 50 && timing.raw_acquire.max_begin_ns == 210 &&
+               timing.raw_acquire.max_end_ns == 260 && timing.raw_acquire_failed.samples == 1 &&
+               timing.raw_acquire_failed.total_ns == 20,
+           "successful and failed raw calls retain independent measured durations");
+    Expect(timing.sampled_loop.samples == 1 && timing.sampled_loop.total_ns == 100 &&
+               timing.sampled_loop.raw_acquire_ns_total == 50 &&
+               timing.sampled_loop.raw_acquire_ns_at_max == 50 &&
+               timing.sampled_loop.max_begin_ns == 200 && timing.sampled_loop.max_end_ns == 300,
+           "sampled loop maximum keeps its own raw component, not independent maxima");
+    Expect(timing.Probe(500) && timing.sampled_loop.max_ns == 200 &&
+               timing.sampled_loop.raw_acquire_ns_at_max == 0,
+           "a later longer interval does not borrow an earlier raw maximum");
+    Expect(!timing.RecordRawAcquire(490, 510, true) && !timing.Probe(499) &&
+               timing.invalid_timestamps == 2 && timing.sampled_loop.samples == 2,
+           "backwards clocks are rejected instead of unsigned-underflow timings");
+    Expect(timing.RecordRawAcquire(510, UINT64_C(1000000200), false) &&
+               timing.Probe(UINT64_C(1000000300)), "cross-second samples remain monotonic");
+    Expect(timing.seconds_size == 2 && timing.seconds[1].raw_acquire_failed.samples == 1 &&
+               timing.seconds[1].sampled_loop.samples == 1,
+           "seconds are assigned by sample endpoint relative to the recorded origin");
+    Expect(timing.Probe(UINT64_C(600000000100)) && timing.seconds_size == 2 &&
+               timing.overflow.sampled_loop.samples == 1 &&
+               timing.sampled_loop.samples == 4,
+           "late samples use bounded overflow without growing or losing global totals");
+    Expect(timing.Json().find("\"probe_poll_stride\":1024") != std::string::npos &&
+               timing.Json().find("\"raw_acquire_failed\":{\"samples\":2") != std::string::npos &&
+               timing.Json().find("\"overflow_from_second\":512") != std::string::npos,
+           "public JSON preserves probe units, failed calls and the bounded overflow");
+    rdma::ReceiveTiming tail(true);
+    Expect(tail.BeginProbe(1000) && !tail.PollProbeDue() &&
+               tail.RecordRawAcquire(1010, 1050, false) && tail.FinishProbe(1100) &&
+               tail.sampled_loop.samples == 1 &&
+               tail.sampled_loop.raw_acquire_ns_at_max == 40 &&
+               tail.Json().find("\"final_partial_polls\":1") != std::string::npos,
+           "shutdown records the final partial probe interval including failed raw calls");
+    Expect(!tail.PollProbeDue() && !tail.FinishProbe(1200),
+           "finished probes cannot keep counting polls or duplicate a shutdown interval");
+    Expect(tail.Json().find("\"probe_begin_monotonic_raw_ns\":1000,") != std::string::npos &&
+               tail.Json().find("\"probe_end_monotonic_raw_ns\":1100,") != std::string::npos &&
+               tail.Json().find("\"probe_finished\":true,") != std::string::npos,
+           "successful finish retains exact loop boundaries despite a duplicate finish attempt");
+    rdma::ReceiveTiming invalid_finish(true);
+    Expect(invalid_finish.BeginProbe(3000) && invalid_finish.Probe(3100) &&
+               !invalid_finish.FinishProbe(3099) &&
+               invalid_finish.Json().find("\"probe_begin_monotonic_raw_ns\":3000,") != std::string::npos &&
+               invalid_finish.Json().find("\"probe_end_monotonic_raw_ns\":0,") != std::string::npos &&
+               invalid_finish.Json().find("\"probe_finished\":false,") != std::string::npos,
+           "rejected backwards finish cannot fabricate a completed probe interval");
+    rdma::ReceiveTiming bounded(true);
+    Expect(bounded.BeginProbe(0) && bounded.Probe(UINT64_C(511000000000)) &&
+               bounded.seconds_size == 512 &&
+               bounded.seconds[511].sampled_loop.samples == 1 &&
+               bounded.Probe(UINT64_C(512000000000)) &&
+               bounded.overflow.sampled_loop.samples == 1 &&
+               bounded.seconds_size == 512,
+           "second 511 is retained and second 512 is overflow without growing storage");
+    rdma::ReceiveTiming lead(true);
+    Expect(lead.BeginProbe(0), "lead-time diagnostic origin begins before senders");
+    for (std::uint64_t second = 120; second < 180; ++second) {
+        const std::uint64_t begin = second * UINT64_C(1000000000);
+        Expect(lead.RecordRawAcquire(begin, begin + 10, true) &&
+                   lead.Probe(begin + 100), "60 observation seconds follow a 120-second lead");
+    }
+    Expect(lead.seconds_size == 180 &&
+               lead.seconds[120].raw_acquire.samples == 1 &&
+               lead.seconds[179].sampled_loop.samples == 1 &&
+               lead.overflow.sampled_loop.samples == 0 &&
+               lead.overflow.raw_acquire.samples == 0,
+           "a 120-second start lead retains all 60 observation seconds outside overflow");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    TestReceiveTimingDiagnostics();
     TestDestinationFilterWildcardsEverySourceField();
     TestPeriodicReceiveStatusRequiresDebugMode();
     TestRawBlockTailAccounting();
@@ -223,6 +326,14 @@ int main() {
     if (failures != 0) {
         std::fprintf(stderr, "%d test assertion(s) failed\n", failures);
         return 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--timing-json") == 0) {
+        rdma_dada::io::rdma::ReceiveTiming example(true);
+        example.BeginProbe(100);
+        example.PollProbeDue();
+        example.RecordRawAcquire(110, 140, false);
+        example.FinishProbe(200);
+        std::puts(example.Json().c_str());
     }
     return 0;
 }

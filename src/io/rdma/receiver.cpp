@@ -1,4 +1,5 @@
 #include "rdma_dada/io/rdma/receiver.h"
+#include "rdma_dada/io/rdma/receive_timing.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -113,7 +114,7 @@ std::uint64_t MonotonicRawNs() {
 }  // namespace
 
 struct RoCEv2Dada::DirectReceiveState {
-    DirectReceiveState(std::size_t wr_depth)
+    DirectReceiveState(std::size_t wr_depth, bool timing_enabled)
         : header_scratch(NULL), header_mr(NULL), ring_prepared(false),
           failed(false), thread_started(false), poll_calls(0), empty_polls(0),
           full_polls(0), completions(0), reposted_wrs(0), repost_failures(0),
@@ -123,7 +124,7 @@ struct RoCEv2Dada::DirectReceiveState {
           completions_after_stop(0),
           exit_reason(RoCEv2Dada::ReceiveExitReason::kNotStopped),
           consecutive_wrong_length(0),
-          targets(wr_depth) {}
+          targets(wr_depth), timing(timing_enabled), timing_joined(false) {}
 
     unsigned char *header_scratch;
     struct ibv_mr *header_mr;
@@ -149,6 +150,8 @@ struct RoCEv2Dada::DirectReceiveState {
     std::atomic<std::uint64_t> completions_after_stop;
     std::atomic<RoCEv2Dada::ReceiveExitReason> exit_reason;
     std::uint32_t consecutive_wrong_length;
+    rdma_dada::io::rdma::ReceiveTiming timing;
+    bool timing_joined;
 };
 
 RoCEv2Dada::RoCEv2Dada(const RdmaParam& value)
@@ -197,7 +200,7 @@ RoCEv2Dada::RoCEv2Dada(const RdmaParam& value)
         return;
     }
 
-    receive_state = new DirectReceiveState(param.recv_wr_num);
+    receive_state = new DirectReceiveState(param.recv_wr_num, param.timing_diagnostics);
     if (!receive_state) return;
     if (param.PrepareRawRingMemory(resource->pd) != 0) {
         fprintf(stderr, "[ERROR] Failed to register PSRDADA ring blocks.\n");
@@ -250,8 +253,16 @@ RoCEv2Dada::RoCEv2Dada(const RdmaParam& value)
 bool RoCEv2Dada::AcquireDirectBlock() {
     if (!receive_state || receive_state->blocks.size() >= 2U) return false;
     DirectRawBlockLease lease = {};
-    if (param.AcquireRawBlockPtr(&lease) != 0 || !lease.addr ||
-        lease.bytes == 0U || lease.bytes % param.pkt_size != 0U) {
+    std::uint64_t begin_ns = 0;
+    if (param.timing_diagnostics) begin_ns = MonotonicRawNs();
+    const int acquired = param.AcquireRawBlockPtr(&lease);
+    std::uint64_t end_ns = 0;
+    if (param.timing_diagnostics) end_ns = MonotonicRawNs();
+    const bool valid = acquired == 0 && lease.addr && lease.bytes != 0U &&
+                       lease.bytes % param.pkt_size == 0U;
+    if (param.timing_diagnostics)
+        receive_state->timing.RecordRawAcquire(begin_ns, end_ns, valid);
+    if (!valid) {
         fprintf(stderr, "[ERROR] Failed to acquire aligned raw ring block.\n");
         if (receive_state) receive_state->failed.store(true);
         return false;
@@ -362,6 +373,8 @@ void *RoCEv2Dada::ReceiveDirectThread(void *arg) {
     std::uint64_t drain_deadline_ns = 0;
     bool draining = false;
     bool drain_deadline_reached = false;
+    if (receiver->param.timing_diagnostics)
+        state->timing.BeginProbe(MonotonicRawNs());
 
     while (!state->failed.load()) {
         if (receiver->stop_requested.load() && !draining) {
@@ -373,6 +386,8 @@ void *RoCEv2Dada::ReceiveDirectThread(void *arg) {
         const int polled = ibv_poll_cq(resource->cq, resource->poll_n,
                                        resource->wc);
         state->poll_calls.fetch_add(1);
+        if (receiver->param.timing_diagnostics && state->timing.PollProbeDue())
+            state->timing.Probe(MonotonicRawNs());
         if (polled < 0) {
             fprintf(stderr, "[ERROR] Failed to poll direct raw CQ.\n");
             state->failed.store(true);
@@ -491,6 +506,8 @@ void *RoCEv2Dada::ReceiveDirectThread(void *arg) {
         }
         if (drain_deadline_reached) break;
     }
+    if (receiver->param.timing_diagnostics)
+        state->timing.FinishProbe(MonotonicRawNs());
     if (state->failed.load())
         state->exit_reason.store(ReceiveExitReason::kError);
     if (!state->failed.load()) receiver->PublishDirectTail();
@@ -543,6 +560,7 @@ int RoCEv2Dada::Stop() {
                 result, strerror(result));
         return RDMA_ERROR;
     }
+    receive_state->timing_joined = true;
     const ReceiveStats stats = GetReceiveStats();
     const std::uint64_t total =
         stats.accepted_packets + stats.wrong_length_packets;
@@ -578,6 +596,8 @@ int RoCEv2Dada::Stop() {
                ? "DRAIN_DEADLINE"
                : stats.exit_reason == ReceiveExitReason::kError
                    ? "ERROR" : "NOT_STOPPED");
+    printf("[RDMA] Receive timing diagnostics: %s\n",
+           GetTimingDiagnosticsJson().c_str());
     fflush(stdout);
     return receive_state->failed.load() ? RDMA_ERROR : RDMA_OK;
 }
@@ -611,6 +631,14 @@ RoCEv2Dada::ReceiveStats RoCEv2Dada::GetReceiveStats() const {
         stats.exit_reason = receive_state->exit_reason.load();
     }
     return stats;
+}
+
+std::string RoCEv2Dada::GetTimingDiagnosticsJson() const {
+    if (!receive_state || !receive_state->timing_joined)
+        return param.timing_diagnostics
+            ? "{\"enabled\":true,\"available\":false}"
+            : "{\"enabled\":false,\"available\":false}";
+    return receive_state->timing.Json();
 }
 
 RoCEv2Dada::~RoCEv2Dada() {

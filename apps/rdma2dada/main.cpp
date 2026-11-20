@@ -21,6 +21,7 @@
 #include "rdma_dada/io/psrdada/ring_writer.h"
 #include "rdma_dada/io/rdma/receive_policy.h"
 #include "rdma_dada/io/rdma/receiver.h"
+#include "rdma_dada/io/rdma/receive_timing.h"
 
 namespace {
 
@@ -109,6 +110,7 @@ void PrintHelp() {
     printf("  --poll-batch N    maximum CQ completions per poll (default: 32)\n");
     printf("  --poll-cpu CPU    direct receive thread CPU (default: unbound)\n");
     printf("  --debug           enable periodic ring status\n");
+    printf("  --diagnostics timing  opt-in raw-call and sampled-loop timing\n");
     printf("  --preflight-only  validate direct receive geometry only\n");
     printf("  --ready-file PATH publish receiver readiness atomically\n");
     printf("  --result-json PATH publish final counters/EOD atomically\n");
@@ -129,6 +131,7 @@ int ParseArgs(RoCEv2Dada::RdmaParam *param, char *plan_path,
         {"preflight-only", no_argument, NULL, 274},
         {"ready-file", required_argument, NULL, 278},
         {"result-json", required_argument, NULL, 279},
+        {"diagnostics", required_argument, NULL, 280},
         {"help", no_argument, NULL, 'h'},
         {0, 0, 0, 0}
     };
@@ -138,6 +141,7 @@ int ParseArgs(RoCEv2Dada::RdmaParam *param, char *plan_path,
     param->poll_batch = rdma_dada::io::rdma::kDefaultReceivePollBatch;
     param->poll_cpu_id = -1;
     param->debug_mode = false;
+    param->timing_diagnostics = false;
     int explicit_poll_cpu = -1;
     while (true) {
         const int option = getopt_long(argc, argv, "h", options, NULL);
@@ -164,6 +168,13 @@ int ParseArgs(RoCEv2Dada::RdmaParam *param, char *plan_path,
             case 279:
                 if (!g_result_path.empty() || optarg[0] == '\0') return -1;
                 g_result_path = optarg;
+                break;
+            case 280:
+                if (!rdma_dada::io::rdma::SelectReceiveTimingDiagnostics(
+                        optarg, &param->timing_diagnostics)) {
+                    fprintf(stderr, "Error: diagnostics accepts timing once\n");
+                    return -1;
+                }
                 break;
             case 'h': PrintHelp(); return -1;
             case -1:
@@ -264,14 +275,14 @@ int main(int argc, char **argv) {
                "DIRECT_RAW 1\nRECEIVER_FLOWS 1\nRECEIVER_QPS 1\n"
                "RECEIVER_CQS 1\nRECEIVER_THREADS 1\nNSGE 2\n"
                "HEADER_SPLIT_BYTES 42\nOUTSTANDING_BLOCKS 2\n"
-               "RECV_WR_NUM %u\nPOLL_BATCH %u\n",
+               "RECV_WR_NUM %u\nPOLL_BATCH %u\nTIMING_DIAGNOSTICS %u\n",
                plan_path, resolved_plan.config_id.c_str(),
                resolved_plan.geometry_id.c_str(),
                resolved_plan.source.raw_key,
                pipeline_layout.raw_block_bytes,
                pipeline_config.raw_ring_blocks,
                resolved_plan.source.receiver_device.c_str(),
-               param.recv_wr_num, param.poll_batch);
+               param.recv_wr_num, param.poll_batch, param.timing_diagnostics ? 1U : 0U);
         return 0;
     }
 
@@ -322,6 +333,7 @@ int main(int argc, char **argv) {
     while (ready_ok && !g_thread_exit) sleep(1);
 
     const int stop_result = receiver->Stop();
+    const std::string timing_diagnostics = receiver->GetTimingDiagnosticsJson();
     delete receiver;
     const int eod_result = g_ringbuf->SendEODAndDisconnect();
     delete g_ringbuf;
@@ -334,7 +346,8 @@ int main(int argc, char **argv) {
         << ",\"ok\":" << (ready_ok && stop_result == 0 && eod_result == 0 ? "true" : "false")
         << ",\"committed_bytes\":" << g_committed_bytes
         << ",\"committed_blocks\":" << g_committed_blocks
-        << ",\"eod\":" << (eod_result == 0 ? "true" : "false") << "}\n";
+        << ",\"eod\":" << (eod_result == 0 ? "true" : "false")
+        << ",\"timing_diagnostics\":" << timing_diagnostics << "}\n";
     if (!PublishLifecycleJson(g_result_path, final_result.str())) {
         fprintf(stderr, "Error: cannot publish lifecycle result file\n");
         return -1;

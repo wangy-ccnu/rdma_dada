@@ -96,3 +96,5 @@ core事件是指定CPU的system-wide而非TID独占；IMC按socket统计并含�
 两端与native测量时长差不超过5%，不能以sampler总寿命或counter runtime代替。
 未确认sampler退出时不删FIFO、不称raw hash已固定或清理PASS。
 这些诊断只支持对应内存路径结论，不能单独确定真实数据流的唯一瓶颈。
+
+接收端`--diagnostics timing`记录调用耗时及每1024次poll的采样区间，不等同于纯阻塞时间。
