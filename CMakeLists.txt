@@ -893,6 +893,20 @@ if(BUILD_RDMA_PIPELINE)
     endif()
 
     if(BUILD_TESTING)
+        add_executable(gpu_pressure_writer_ipc_test tests/gpu_pressure_writer_ipc_test.cpp)
+        target_link_libraries(gpu_pressure_writer_ipc_test PRIVATE
+            rdma_gpu_pressure_plan ${PSRDADA_TARGET} Threads::Threads)
+        add_library(gpu_pressure_lock_interposer MODULE tests/gpu_pressure_writer_ipc_test.cpp)
+        target_compile_definitions(gpu_pressure_lock_interposer PRIVATE RDMA_DADA_TEST_LOCK_INTERPOSER)
+        target_link_libraries(gpu_pressure_lock_interposer PRIVATE ${PSRDADA_TARGET} ${CMAKE_DL_LIBS})
+        add_dependencies(gpu_pressure_writer_ipc_test gpu_pressure_writer gpu_pressure_lock_interposer)
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/test-results/gpu-pressure-writer")
+        add_test(NAME gpu_pressure_writer_ipc_test
+            COMMAND gpu_pressure_writer_ipc_test $<TARGET_FILE:gpu_pressure_writer>
+                "${CMAKE_BINARY_DIR}/test-results/gpu-pressure-writer"
+                $<TARGET_FILE:gpu_pressure_lock_interposer>)
+        set_tests_properties(gpu_pressure_writer_ipc_test PROPERTIES
+            LABELS "psrdada;integration;gpu-pressure" TIMEOUT 30 RUN_SERIAL TRUE)
         add_executable(psrdada_ipc_layout_probe tests/psrdada_ipc_layout_probe.c)
         target_link_libraries(psrdada_ipc_layout_probe PRIVATE ${PSRDADA_TARGET})
         add_executable(direct_compute_ipc_fixture tests/direct_compute_ipc_fixture.cpp)

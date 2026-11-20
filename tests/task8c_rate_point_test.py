@@ -9,6 +9,7 @@ import io
 import json
 import math
 import pathlib
+import shlex
 import os
 import subprocess
 import sys
@@ -6215,6 +6216,350 @@ class DirectStopGateTests(unittest.TestCase):
             actual = {role: json.loads((root / f"{role}.actual.json").read_text())
                       for role in ("receiver", "worker", "reader")}
             self.assertEqual(actual, json.loads(bundle["direct-ring-config.json"])["process_commands"])
+
+
+class FixedCadenceGpuTests(unittest.TestCase):
+    """Catch source/GPU accounting confusion without requiring CUDA or SSH."""
+
+    def plan(self, mode="SYNCHRONOUS_DIRECT"):
+        plan = dataclasses.replace(make_plan(
+            0.067108864, 2.0, compute_consumer="dbnull", pipeline_stage="gpu",
+            cuda_pipeline_mode=mode, cuda_inflight_blocks=3 if mode == "STAGED_PIPELINE" else 1,
+        ), gpu_writer_mode="drop-on-full")
+        artifacts = dict(plan.artifact_files)
+        artifacts["output.header"] += b"FILE_SIZE 0\n"
+        return dataclasses.replace(plan, artifact_files=artifacts)
+
+    def statistics(self, plan, published=2, drops=0, missed=0, late=0):
+        total = published + 2
+        writer = dict(schema_version=1, writer_mode="drop-on-full", blocks_per_second=1,
+                      planned_blocks=2, offered_blocks=2, attempted_blocks=published+drops,
+                      published_blocks=published, ring_full_dropped_blocks=drops,
+                      missed_deadline_blocks=missed, late_commit_blocks=late,
+                      block_bytes=8388608, published_bytes=published*8388608,
+                      active_elapsed_ns=2000000000, rate_window_ns=2000000000,
+                      actual_payload_gbps=published*0.033554432,
+                      offered_payload_gbps=0.067108864,
+                      attempted_payload_gbps=(published+drops)*0.033554432,
+                      priming_blocks=2, priming_requested_blocks=2,
+                      priming_output_ready_threshold=1, priming_output_ready_blocks=1,
+                      total_published_blocks=total, total_published_bytes=total*8388608,
+                      setup_elapsed_ns=100, initialization_elapsed_ns=20,
+                      priming_elapsed_ns=30, drain_elapsed_ns=40,
+                      eod_sent=True, source_failed=False, source_error="none",
+                      supervisor_cleanup_required=False, accounting_valid=True)
+        staged = json.loads(plan.resolved_plan["source_json"])["processing"].get("cuda_pipeline", {}).get("mode") == "STAGED_PIPELINE"
+        metrics = dict(execution_mode="STAGED_PIPELINE" if staged else "SYNCHRONOUS_DIRECT",
+                       inflight_blocks=3 if staged else 1, blocks=total,
+                       input_bytes=total*8388608, output_bytes=total*33554432,
+                       submitted_blocks=total if staged else 0,
+                       completed_blocks=total if staged else 0,
+                       published_blocks=total if staged else 0,
+                       transfer_elapsed_ns=2000000000, input_payload_gbps=0.134217728)
+        if staged:
+            metrics.update(max_inflight=3, cuda_h2d_stream_count=1,
+                           cuda_compute_stream_count=3, cuda_d2h_stream_count=3,
+                           cuda_submission_policy="ONE_BLOCK_H2D_LOOKAHEAD",
+                           h2d_lookahead_submission_count=total-1, h2d_lookahead_eod_flush_count=1,
+                           h2d_compute_overlap_sample_count=total-1,
+                           h2d_compute_overlap_ns_total=100, h2d_compute_overlap_ns_max=100,
+                           input_staging_bytes=0, input_staging_copy_ns_total=0,
+                           input_staging_copy_ns_max=0, input_ring_cuda_registered=True,
+                           registered_ring_blocks=8, registered_ring_bytes=67108864,
+                           input_ring_registration_ns=100, output_staging_bytes=total*33554432,
+                           active_elapsed_ns=2000000000, active_input_payload_gbps=0.134217728)
+        return dict(input_writer=writer, gpu=dict(completed=True, metrics=metrics),
+                    output=dict(consumer="dada_dbnull", exit_code=0, zero_copy=True, single_transfer=True))
+
+    def test_cli_mode_default_and_gpu_only_guard(self):
+        parser = MODULE._build_parser()
+        args = parser.parse_args(["--aggregate-gbps", "1", "--dry-run"])
+        self.assertEqual(args.gpu_writer_mode, "blocking")
+        for stage in ("full", "receive", "unpack"):
+            with self.subTest(stage=stage), self.assertRaisesRegex(ValueError, "gpu_writer_mode"):
+                MODULE.RateRequest(1.0, 2.0, pipeline_stage=stage,
+                                   gpu_writer_mode="drop-on-full").validate()
+        MODULE.RateRequest(1.0, 2.0, pipeline_stage="gpu", gpu_writer_mode="drop-on-full").validate()
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output):
+            self.assertEqual(MODULE.main(["--aggregate-gbps", "1", "--pipeline-stage", "gpu",
+                                          "--gpu-writer-mode", "drop-on-full", "--dry-run"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["gpu_writer_mode"], "drop-on-full")
+
+    def test_compile_retains_runtime_mode_without_adding_observation_schema(self):
+        for finite in (False, True):
+            with self.subTest(finite=finite), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                plan = self.plan()
+                observation = json.loads(plan.resolved_plan["source_json"])
+                observation["wire"]["profile"] = "/tmp/wire-profile.json"
+                observation["blocks"] = {"window_blocks": 2}
+                template = root / "observation.json"
+                template.write_text(json.dumps(observation))
+                if finite:
+                    plan = dataclasses.replace(plan, artifact_files=dict(plan.artifact_files,
+                        **{"output.header": b"FILE_SIZE 134217728\n"}))
+                request = MODULE.RateRequest(.067108864, 2.0, pipeline_stage="gpu",
+                                             compute_consumer="dbnull", gpu_writer_mode="drop-on-full")
+                with mock.patch.object(MODULE, "_run_observation_compiler"), mock.patch.object(
+                        MODULE.RatePlan, "from_artifact_directory", return_value=plan):
+                    if finite:
+                        with self.assertRaises(MODULE.StageError) as raised:
+                            MODULE.compile_rate_plan(request, template, pathlib.Path("/compiler"), root / "run", object())
+                        self.assertEqual(raised.exception.stage, "CONFIG_READY")
+                    else:
+                        compiled = MODULE.compile_rate_plan(request, template, pathlib.Path("/compiler"), root / "run", object())
+                        self.assertEqual(compiled.gpu_writer_mode, "drop-on-full")
+                        rendered = json.loads((root / "run/observation.json").read_text())
+                        self.assertNotIn("gpu_writer_mode", rendered)
+                        self.assertEqual(rendered["processing"], observation["processing"])
+                        self.assertEqual(compiled.artifact_files["output.header"], plan.artifact_files["output.header"])
+
+    def test_runtime_plan_separates_priming_and_unchanged_header(self):
+        plan = self.plan()
+        pressure = plan.as_dict()["gpu_input"]
+        self.assertEqual(plan.as_dict()["gpu_writer_mode"], "drop-on-full")
+        self.assertEqual(pressure["block_count"], 2)
+        self.assertEqual(pressure["priming_blocks"], 2)
+        self.assertEqual(pressure["expected_total_blocks"], 4)
+        self.assertEqual(pressure["setup_timeout_ms"], 30000)
+        self.assertEqual(pressure["drain_timeout_ms"], 10000)
+        self.assertGreater(pressure["finish_timeout_seconds"], 42)
+        self.assertEqual(pressure["gpu_timing_scope"], "active_and_priming_blocks")
+        self.assertEqual(pressure["compiled_output_file_size"], 0)
+        bundle = MODULE.build_qths_bundle(plan, "/tmp/cadence-contract")
+        self.assertEqual(bundle["unpacked.header"], plan.artifact_files["unpacked.header"])
+
+    def test_zero_loss_direct_and_staged_close_with_priming(self):
+        for mode in ("SYNCHRONOUS_DIRECT", "STAGED_PIPELINE"):
+            plan = self.plan(mode)
+            statistics = self.statistics(plan)
+            MODULE._validate_statistics(statistics, plan, "")
+            statistics["gpu"]["metrics"]["blocks"] = 2
+            with self.assertRaises(MODULE.StageError) as raised:
+                MODULE._validate_statistics(statistics, plan, "")
+            self.assertEqual(raised.exception.classification, "PRODUCT_FAIL")
+
+    def test_capacity_drops_are_performance_not_correctness_failure(self):
+        for mode in ("SYNCHRONOUS_DIRECT", "STAGED_PIPELINE"):
+            plan = self.plan(mode)
+            with self.assertRaises(MODULE.StageError) as raised:
+                MODULE._validate_statistics(self.statistics(plan, published=1, drops=1), plan, "")
+            self.assertEqual(raised.exception.classification, "PERFORMANCE_FAIL")
+            self.assertIn("ring_full_dropped_blocks", raised.exception.stderr)
+
+    def test_source_missed_or_late_is_not_a_gpu_capacity_boundary(self):
+        for kwargs in (dict(published=1, missed=1), dict(late=1)):
+            plan = self.plan()
+            with self.assertRaises(MODULE.StageError) as raised:
+                MODULE._validate_statistics(self.statistics(plan, **kwargs), plan, "")
+            self.assertEqual(raised.exception.classification, "HARNESS_FAIL")
+
+    def test_source_window_tolerance_is_unchanged_and_not_finish_grace(self):
+        for elapsed, accepted in ((2040000000, True), (2040000001, False),
+                                   (1970000000, True), (1950000000, False)):
+            with self.subTest(elapsed=elapsed):
+                plan = self.plan()
+                statistics = self.statistics(plan)
+                writer = statistics["input_writer"]
+                writer["active_elapsed_ns"] = writer["rate_window_ns"] = elapsed
+                # Active numerator is 16MiB, not 32MiB including preparation.
+                for name in ("actual_payload_gbps", "offered_payload_gbps", "attempted_payload_gbps"):
+                    writer[name] = 16777216*8/elapsed
+                if accepted:
+                    MODULE._validate_statistics(statistics, plan, "")
+                else:
+                    with self.assertRaises(MODULE.StageError) as raised:
+                        MODULE._validate_statistics(statistics, plan, "")
+                    self.assertEqual(raised.exception.classification, "HARNESS_FAIL")
+
+    def test_source_accounting_and_priming_are_required(self):
+        for name, value in (("blocks_per_second", True), ("blocks_per_second", 2),
+                            ("offered_blocks", 1), ("attempted_blocks", 3),
+                            ("priming_blocks", 0), ("priming_output_ready_blocks", 0),
+                            ("rate_window_ns", 1), ("published_bytes", 1),
+                            ("source_failed", True), ("accounting_valid", False),
+                            ("actual_payload_gbps", float("nan"))):
+            with self.subTest(name=name):
+                plan = self.plan()
+                statistics = self.statistics(plan)
+                statistics["input_writer"][name] = value
+                with self.assertRaises(MODULE.StageError) as raised:
+                    MODULE._validate_statistics(statistics, plan, "")
+                self.assertEqual(raised.exception.classification, "HARNESS_FAIL")
+
+    def test_disk_sink_closure_counts_preparation_output_bytes(self):
+        plan = dataclasses.replace(self.plan(), compute_consumer="dbdisk")
+        statistics = self.statistics(plan)
+        statistics["output"] = dict(consumer="dada_dbdisk", exit_code=0, file_count=1,
+                                    data_bytes=134217728)
+        MODULE._validate_statistics(statistics, plan, "")
+        statistics["output"]["data_bytes"] = 67108864
+        with self.assertRaises(MODULE.StageError) as raised:
+            MODULE._validate_statistics(statistics, plan, "")
+        self.assertEqual(raised.exception.classification, "PRODUCT_FAIL")
+
+    def test_measured_zero_only_for_valid_explicit_drop_source(self):
+        plan = self.plan()
+        result = dict(plan=plan.as_dict(), statistics=self.statistics(plan, published=0, drops=2))
+        self.assertEqual(MODULE._actual_result_payload_gbps(result), 0.0)
+        for name, value in (("blocks_per_second", 2), ("offered_blocks", 0), ("writer_mode", "blocking")):
+            broken = copy.deepcopy(result)
+            broken["statistics"]["input_writer"][name] = value
+            with self.assertRaises(ValueError):
+                MODULE._actual_result_payload_gbps(broken)
+        broken = copy.deepcopy(result)
+        del broken["plan"]["compute_block_bytes"]
+        with self.assertRaises(ValueError):
+            MODULE._actual_result_payload_gbps(broken)
+
+    def test_legacy_blocking_source_rate_mismatch_keeps_product_classification(self):
+        plan = dataclasses.replace(self.plan(), gpu_writer_mode="blocking")
+        statistics = GpuOnlyFakeBackend().collect(plan, pathlib.Path("/unused"))
+        MODULE._validate_statistics(statistics, plan, "")
+        statistics["input_writer"]["blocks_per_second"] = 2
+        with self.assertRaises(MODULE.StageError) as raised:
+            MODULE._validate_statistics(statistics, plan, "")
+        self.assertEqual(raised.exception.classification, "PRODUCT_FAIL")
+        self.assertIn("input_writer.blocks_per_second", raised.exception.stderr)
+
+    def test_drop_mode_rejects_consumer_finite_file_size_without_rewriting(self):
+        for header in (b"FILE_SIZE 134217728\n", b"HDR_SIZE 4096\n", b"FILE_SIZE 0\nFILE_SIZE 1\n"):
+            plan = self.plan()
+            artifacts = dict(plan.artifact_files, **{"output.header": header})
+            with self.assertRaisesRegex(ValueError, "FILE_SIZE"):
+                MODULE.build_qths_bundle(dataclasses.replace(plan, artifact_files=artifacts), "/tmp/drop")
+
+    def test_start_launches_native_source_with_bounded_priming_contract(self):
+        # Execute the generated launch command, recording native argv at the boundary.
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "supervise.py").write_text("import os,sys\nos.execv(sys.argv[2],sys.argv[2:])\n")
+            native = root / "gpu_pressure_writer"
+            native.write_text(f"#!{sys.executable}\nimport json,pathlib,sys\npathlib.Path({str(root / 'argv.json')!r}).write_text(json.dumps(sys.argv[1:]))\n")
+            native.chmod(0o755)
+            plan = self.plan()
+            bundle = MODULE.build_qths_bundle(plan, str(root), qths_binary_dir=str(root))
+            launch = next(line for line in bundle["start.sh"].splitlines() if '"$run_dir/input-writer.exit"' in line)
+            completed = subprocess.run(["bash", "-c", f"run_dir={shlex.quote(str(root))}\nproject={shlex.quote(str(root))}\n{launch}\nwait\n"], capture_output=True, text=True, timeout=3)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            argv = json.loads((root / "argv.json").read_text())
+            for flag, expected in (("--mode", "drop-on-full"), ("--output-key", "00d6"),
+                                   ("--priming-blocks", "2"), ("--setup-timeout-ms", "30000"),
+                                   ("--drain-timeout-ms", "10000"), ("--block-count", "2")):
+                self.assertIn(flag, argv)
+                self.assertEqual(argv[argv.index(flag)+1], expected)
+
+    def test_gpu_finish_waits_for_controlled_completion_and_has_real_timeout(self):
+        for completes in (True, False):
+            with self.subTest(completes=completes), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                bundle = MODULE.build_qths_bundle(self.plan(), str(root))
+                for name, content in bundle.items():
+                    if isinstance(content, str):
+                        (root / name).write_text(content)
+                process = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(.15 if " + str(completes) + " else 30)"])
+                def reap():
+                    code = process.wait()
+                    (root / "input-writer.exit").write_text(str(code))
+                reaper = threading.Thread(target=reap)
+                reaper.start()
+                for name in ("input-writer", "pipeline-worker", "reader"):
+                    (root / f"{name}.pid").write_text(str(process.pid))
+                    if name != "input-writer":
+                        (root / f"{name}.exit").write_text("0")
+                env = dict(os.environ, TASK8C_WAIT_SLEEP="0.01")
+                if not completes:
+                    env["TASK8C_FINISH_TIMEOUT_SECONDS"] = "0.5"
+                started = time.monotonic()
+                try:
+                    finished = subprocess.run(["bash", str(root / "finish.sh")], capture_output=True, text=True, timeout=3, env=env)
+                    self.assertLess(time.monotonic()-started, 2)
+                    self.assertEqual(finished.returncode, 0 if completes else 1, finished.stderr)
+                    finish_result = json.loads((root / "gpu-finish-result.json").read_text())
+                    self.assertEqual(finish_result["timeout_seconds"], 62 if completes else .5)
+                    if not completes:
+                        self.assertGreaterEqual(time.monotonic()-started, .45)
+                        self.assertIn("did not exit", finished.stderr)
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                    reaper.join(timeout=3)
+
+    def test_failed_finish_retains_first_error_and_raw_metrics_before_after_reap(self):
+        test_case = self
+        # SSH/scp is an external boundary. Real collection, cleanup, controller,
+        # atomic local capture and compaction remain in use.
+        class MetricTransport(RecordingTransport):
+            def __init__(self, missing_post):
+                super().__init__()
+                self.reaped = False
+                self.missing_post = missing_post
+            def run(self, argv, stage, check=True):
+                if stage == "COLLECTING" and any(item.endswith("/finish.sh") for item in argv):
+                    raise MODULE.StageError(stage, argv, 1, "", "ORIGINAL FINISH TIMEOUT", "HARNESS_FAIL")
+                if stage == "CLEANUP" and any(item.endswith("/cleanup.sh") for item in argv):
+                    self.reaped = True
+                if argv[0] == "scp":
+                    name = pathlib.PurePosixPath(argv[-2]).name
+                    if name in ("gpu-pressure-writer-metrics.json", "pipeline-worker-metrics.json"):
+                        if self.reaped and self.missing_post:
+                            # A failed scp may leave a truncated partial: it must
+                            # not replace an original or count as evidence.
+                            pathlib.Path(argv[-1]).write_text("TRUNCATED")
+                            return subprocess.CompletedProcess(argv, 1, "", "metrics unavailable")
+                        phase = "post" if self.reaped else "collect" if stage == "COLLECTING" else "pre"
+                        text = f"{{broken-{name}-{phase}\n"  # preserve bytes even if malformed
+                    else:
+                        text = "{}"
+                    pathlib.Path(argv[-1]).write_text(text)
+                return super().run(argv, stage, check)
+
+        for missing in (False, True):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                transport = MetricTransport(missing)
+                live = MODULE.SshBackend(transport=transport, project_root=root, known_hosts=root / "known")
+                live.remote_run_dir = "/tmp/gpu-cadence-evidence-fixture"
+                live._pipeline_stage = "gpu"
+                live._compute_consumer = "dbnull"
+                class Backend(GpuOnlyFakeBackend):
+                    def collect(self, plan, run_dir):
+                        return live.collect(plan, run_dir)
+                    def cleanup(self, resources, run_dir):
+                        return live.cleanup(resources, run_dir)
+                result = MODULE.RatePointController(Backend(), root, "measured-01").run(self.plan())
+                self.assertEqual(result["failure"]["stderr"], "ORIGINAL FINISH TIMEOUT")
+                self.assertEqual(result["TEST_RESULT"], "HARNESS_FAIL")
+                compact = MODULE.compact_suite_run(root, "measured-01", result)
+                self.assertEqual(compact["failure"], result["failure"])
+                artifacts = compact.get("gpu_metric_artifacts", [])
+                self.assertEqual(len(artifacts), 4 if missing else 6)
+                finish_artifacts = compact.get("gpu_finish_artifacts", [])
+                self.assertTrue(any(item["source"] == "qths/gpu-finish-result.json"
+                                    for item in finish_artifacts))
+                for artifact in artifacts:
+                    name = pathlib.PurePosixPath(artifact["source"]).name.replace("-post-cleanup", "")
+                    phase = "post" if "post-cleanup" in artifact["source"] else "pre" if "qths-cleanup" in artifact["source"] else "collect"
+                    expected = f"{{broken-{name}-{phase}\n"
+                    test_case.assertEqual(artifact["raw_content"], expected)
+                    test_case.assertEqual(artifact["sha256"], hashlib.sha256(expected.encode()).hexdigest())
+                self.assertEqual(compact["cleanup"]["retained_remote_run_dir"], live.remote_run_dir if missing else None)
+                removed = any("rm" in call[2] and "-rf" in call[2] for call in transport.calls)
+                self.assertEqual(removed, not missing)
+
+    def test_failed_finish_keeps_first_error_when_local_snapshot_directory_is_unwritable(self):
+        class FinishFailure(RecordingTransport):
+            def run(self, argv, stage, check=True):
+                raise MODULE.StageError(stage, argv, 1, "", "FIRST FINISH ERROR", "HARNESS_FAIL")
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "qths").write_text("not a directory")
+            backend = MODULE.SshBackend(transport=FinishFailure())
+            backend.remote_run_dir = "/tmp/finish-error"
+            with self.assertRaises(MODULE.StageError) as raised:
+                backend.collect(self.plan(), root)
+            self.assertEqual(raised.exception.stderr, "FIRST FINISH ERROR")
 
 
 if __name__ == "__main__":

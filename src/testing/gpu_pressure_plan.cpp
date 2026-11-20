@@ -78,12 +78,51 @@ std::uint64_t ScheduledOffsetNs(std::uint64_t block_index,
     if (!CheckedMultiply(seconds, 1000000000ULL, &whole_ns)) {
         return std::numeric_limits<std::uint64_t>::max();
     }
-    const std::uint64_t fraction_ns =
-        (remainder * 1000000000ULL) / blocks_per_second;
+    const std::uint64_t fraction_ns = static_cast<std::uint64_t>(
+        (static_cast<unsigned __int128>(remainder) * 1000000000ULL) /
+        blocks_per_second);
     if (fraction_ns > std::numeric_limits<std::uint64_t>::max() - whole_ns) {
         return std::numeric_limits<std::uint64_t>::max();
     }
     return whole_ns + fraction_ns;
+}
+
+bool ValidateFixedCadence(std::uint64_t count, std::uint64_t rate,
+                         std::string* error) {
+    if (!count || !rate || rate > 1000000000ULL)
+        return Fail("cadence needs positive count and 1..1e9 blocks/second", error);
+    if (ScheduledOffsetNs(count, rate) == std::numeric_limits<std::uint64_t>::max())
+        return Fail("cadence window overflows nanoseconds", error);
+    return true;
+}
+
+FixedCadenceSlot SelectFixedCadenceSlot(std::uint64_t cursor,
+                                       std::uint64_t count,
+                                       std::uint64_t rate,
+                                       std::uint64_t elapsed) {
+    if (cursor >= count) return {count, 0U, true};
+    // Find the first slot whose end is strictly after now. Binary search avoids
+    // looping through a potentially very large missed interval.
+    std::uint64_t low = cursor, high = count;
+    while (low < high) {
+        const std::uint64_t mid = low + (high - low) / 2U;
+        if (ScheduledOffsetNs(mid + 1U, rate) <= elapsed) low = mid + 1U;
+        else high = mid;
+    }
+    return {low, low - cursor, low == count};
+}
+
+bool ValidPressureAccounting(const PressureAccounting& a) {
+    return a.offered == a.planned && a.published <= a.attempted &&
+        a.ring_full_dropped == a.attempted - a.published &&
+        a.attempted <= a.offered &&
+        a.missed_deadline == a.offered - a.attempted &&
+        a.late_commit <= a.published;
+}
+
+int SingleReaderSlotReady(unsigned pending_transfers, int clear_credits) {
+    if (pending_transfers > 1 || clear_credits < 0) return -1;
+    return pending_transfers == 0 || clear_credits > 0 ? 1 : 0;
 }
 
 }  // namespace testing

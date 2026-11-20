@@ -179,8 +179,12 @@ class RateRequest:
     pipeline_profiler: str = "none"
     receiver_host: str = "qths1"
     start_lead_seconds: int = 180
+    gpu_writer_mode: str = "blocking"
 
     def validate(self) -> None:
+        if self.gpu_writer_mode not in ("blocking", "drop-on-full") or (
+                self.gpu_writer_mode != "blocking" and self.pipeline_stage != "gpu"):
+            raise ValueError("gpu_writer_mode drop-on-full requires gpu pipeline_stage")
         _validate_receiver_host(self.receiver_host)
         if type(self.start_lead_seconds) is not int or self.start_lead_seconds < 90:
             raise ValueError("start_lead_seconds must be an integer >= 90")
@@ -434,6 +438,7 @@ class RatePlan:
     sender_source_port_102: int | None = None
     profile_evidence: dict[str, Any] = dataclasses.field(default_factory=dict)
     receiver_host: str = "qths1"
+    gpu_writer_mode: str = "blocking"
 
     @property
     def sender_group_count(self) -> int:
@@ -727,7 +732,21 @@ class RatePlan:
                 ),
                 "total_bytes": pressure.total_bytes,
                 "duration_seconds": pressure.duration_seconds,
+                "priming_blocks": pressure.priming_blocks,
+                "priming_output_ready_threshold": 1 if pressure.priming_blocks else 0,
+                "expected_total_blocks": pressure.block_count + pressure.priming_blocks,
+                "active_window_seconds": pressure.duration_seconds,
+                "rate_basis": "planned_block_aligned",
+                "setup_timeout_ms": pressure.setup_timeout_ms,
+                "drain_timeout_ms": pressure.drain_timeout_ms,
+                "completion_grace_seconds": pressure.completion_grace_seconds,
+                "finish_timeout_seconds": pressure.finish_timeout_seconds,
+                "gpu_timing_scope": "active_and_priming_blocks" if self.gpu_writer_mode == "drop-on-full" else "active_blocks",
             }
+            if self.gpu_writer_mode == "drop-on-full":
+                result["gpu_input"]["compiled_output_file_size"] = _gpu_eod_output_file_size(
+                    self.artifact_files["output.header"])
+            result["gpu_writer_mode"] = self.gpu_writer_mode
         elif self.pipeline_stage != "unpack" and "output" in self.ring_plan.get("rings", {}):
             result.update({
                 "output_block_bytes": self.output_block_bytes,
@@ -744,6 +763,25 @@ class GpuPressureInputPlan:
     total_bytes: int
     bytes_per_second: int
     duration_seconds: int
+    priming_blocks: int = 0
+    setup_timeout_ms: int = 30000
+    drain_timeout_ms: int = 10000
+    completion_grace_seconds: int = 20
+
+    @property
+    def finish_timeout_seconds(self) -> int:
+        return (self.duration_seconds + self.setup_timeout_ms // 1000
+                + self.drain_timeout_ms // 1000 + self.completion_grace_seconds)
+
+
+def _gpu_eod_output_file_size(header: bytes) -> int:
+    """Require compiler-generated EOD-only output; never rewrite a header."""
+    text = header.split(b"\0", 1)[0].decode("ascii")
+    file_sizes = [line.split()[1:] for line in text.splitlines()
+                  if line.split() and line.split()[0] == "FILE_SIZE"]
+    if file_sizes != [["0"]]:
+        raise ValueError("drop-on-full requires compiled output FILE_SIZE 0 for EOD closure")
+    return 0
 
 
 def derive_gpu_pressure_input(plan: RatePlan) -> GpuPressureInputPlan:
@@ -763,7 +801,8 @@ def derive_gpu_pressure_input(plan: RatePlan) -> GpuPressureInputPlan:
     total_bytes = block_count * plan.compute_block_bytes
     bytes_per_second = blocks_per_second * plan.compute_block_bytes
     return GpuPressureInputPlan(
-        blocks_per_second, block_count, total_bytes, bytes_per_second, duration
+        blocks_per_second, block_count, total_bytes, bytes_per_second, duration,
+        priming_blocks=2 if plan.gpu_writer_mode == "drop-on-full" else 0,
     )
 
 
@@ -1110,7 +1149,14 @@ def compile_rate_plan(
         sender_source_port_101=request.sender_source_port_101,
         sender_source_port_102=request.sender_source_port_102,
         receiver_host=request.receiver_host,
+        gpu_writer_mode=request.gpu_writer_mode,
     )
+    if plan.gpu_writer_mode == "drop-on-full":
+        try:
+            _gpu_eod_output_file_size(plan.artifact_files["output.header"])
+        except (KeyError, ValueError) as error:
+            raise StageError("CONFIG_READY", ["validate", "output.header"], 1, "",
+                             str(error), "HARNESS_FAIL") from error
     profile_evidence: dict[str, Any]
     if request.baseline_profile_path is not None:
         try:
@@ -2006,6 +2052,15 @@ def _build_gpu_qths_bundle(
     """Build an isolated compute-ring -> GPU worker -> output-ring run."""
     supervise = build_process_supervisor()
     pressure = derive_gpu_pressure_input(plan)
+    writer_options = ""
+    if plan.gpu_writer_mode == "drop-on-full":
+        # dbnull uses FILE_SIZE as a read-stop; preparation requires EOD-only
+        # termination. Reject incompatible compiler output, never rewrite it.
+        _gpu_eod_output_file_size(plan.artifact_files["output.header"])
+        writer_options = (f" --mode drop-on-full --output-key {plan.output_key}"
+                          f" --priming-blocks {pressure.priming_blocks}"
+                          f" --setup-timeout-ms {pressure.setup_timeout_ms}"
+                          f" --drain-timeout-ms {pressure.drain_timeout_ms}")
     sink_directory = "$run_dir/output"
     processing_numa = plan.effective_processing_numa_node
     numa_env = (
@@ -2071,28 +2126,54 @@ echo $! >"$run_dir/pipeline-worker.pid"
 sleep 1
 kill -0 "$(cat "$run_dir/reader.pid")"
 kill -0 "$(cat "$run_dir/pipeline-worker.pid")"
-/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/input-writer.exit" "$project/gpu_pressure_writer" --key {plan.compute_key} --header "$run_dir/unpacked.header" --block-bytes {plan.compute_block_bytes} --block-count {pressure.block_count} --blocks-per-second {pressure.blocks_per_second} --metrics-json "$run_dir/gpu-pressure-writer-metrics.json" >"$run_dir/input-writer.log" 2>&1 &
+/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/input-writer.exit" "$project/gpu_pressure_writer" --key {plan.compute_key} --header "$run_dir/unpacked.header" --block-bytes {plan.compute_block_bytes} --block-count {pressure.block_count} --blocks-per-second {pressure.blocks_per_second}{writer_options} --metrics-json "$run_dir/gpu-pressure-writer-metrics.json" >"$run_dir/input-writer.log" 2>&1 &
 echo $! >"$run_dir/input-writer.pid"
 touch "$run_dir/pipeline.ready"
 '''
     finish = f'''#!/usr/bin/env bash
 set -euo pipefail
 run_dir={remote_run_dir}
-attempts=${{TASK8C_WAIT_ATTEMPTS:-600}}
-wait_sleep=${{TASK8C_WAIT_SLEEP:-0.1}}
-for name in input-writer pipeline-worker reader; do
-  pid=$(cat "$run_dir/$name.pid")
-  for _ in $(seq 1 "$attempts"); do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep "$wait_sleep"
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    echo "$name pid $pid did not exit" >&2
-    exit 1
-  fi
-  test "$(cat "$run_dir/$name.exit")" = 0
-done
+exec /usr/bin/python3 "$run_dir/gpu_finish.py" "$run_dir"
 '''
+    gpu_finish = '''#!/usr/bin/env python3
+import json, math, os, pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+budget = float(os.environ.get("TASK8C_FINISH_TIMEOUT_SECONDS", DEFAULT_BUDGET))
+interval = float(os.environ.get("TASK8C_WAIT_SLEEP", "0.1"))
+if "TASK8C_WAIT_ATTEMPTS" in os.environ and "TASK8C_FINISH_TIMEOUT_SECONDS" not in os.environ:
+    budget = int(os.environ["TASK8C_WAIT_ATTEMPTS"]) * interval
+if not math.isfinite(budget) or budget < 0 or not math.isfinite(interval) or interval < 0:
+    raise SystemExit("invalid GPU finish budget")
+started = time.monotonic()
+deadline = started + budget
+first_error = None
+try:
+    for name in ("input-writer", "pipeline-worker", "reader"):
+        pid = int((root / (name + ".pid")).read_text())
+        if pid <= 1:
+            raise RuntimeError(name + " has invalid owned PID")
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{name} pid {pid} did not exit within {budget}s GPU finish budget")
+            time.sleep(min(max(interval, .001), max(0, deadline-time.monotonic())))
+        code = int((root / (name + ".exit")).read_text())
+        if code:
+            raise RuntimeError(f"{name} exited {code}")
+except Exception as error:
+    first_error = str(error)
+result = dict(timeout_seconds=budget, elapsed_seconds=time.monotonic()-started,
+              first_error=first_error, completed=first_error is None)
+temporary = root / "gpu-finish-result.json.tmp"
+temporary.write_text(json.dumps(result, sort_keys=True) + "\\n")
+temporary.replace(root / "gpu-finish-result.json")
+if first_error:
+    sys.stderr.write(first_error + "\\n")
+    raise SystemExit(1)
+'''.replace("DEFAULT_BUDGET", repr(pressure.finish_timeout_seconds))
     cleanup = f'''#!/usr/bin/env bash
 set +e
 run_dir={remote_run_dir}
@@ -2149,6 +2230,7 @@ summary = {{"consumer": "dada_dbdisk", "exit_code": int((root / "reader.exit").r
         "prepare.sh": prepare,
         "start.sh": start,
         "finish.sh": finish,
+        "gpu_finish.py": gpu_finish,
         "cleanup.sh": cleanup,
         "summarize.py": summarize,
     })
@@ -3252,17 +3334,64 @@ class SshBackend:
         self._capture_sender_nic("after")
         return outputs
 
+    def _capture_gpu_metric_originals(self, run_dir: pathlib.Path, root_name: str,
+                                      stage: str, suffix: str = "") -> list[str]:
+        """Publish a complete scp atomically; failed partials are not evidence."""
+        root = run_dir / root_name
+        try:
+            root.mkdir(exist_ok=True)
+        except OSError as error:
+            return [str(error)]
+        errors = []
+        artifacts = []
+        for name in ("gpu-pressure-writer-metrics.json", "pipeline-worker-metrics.json", "gpu-finish-result.json"):
+            target = root / (pathlib.Path(name).stem + suffix + ".json")
+            partial = target.with_name(target.name + ".part")
+            try:
+                completed = self.transport.run(self._scp_argv(
+                    f"{self.receiver_host}:{self.remote_run_dir}/{name}", str(partial)), stage, check=False)
+                if completed.returncode or not partial.is_file():
+                    raise ValueError(f"{name}: exit={completed.returncode}: {completed.stderr}")
+                contents = partial.read_bytes()
+                partial.replace(target)
+                artifacts.append(dict(source=target.name, bytes=len(contents),
+                                      sha256=hashlib.sha256(contents).hexdigest()))
+            except Exception as error:
+                if name != "gpu-finish-result.json":
+                    errors.append(str(error))
+            finally:
+                try:
+                    partial.unlink(missing_ok=True)
+                except OSError as error:
+                    errors.append(str(error))
+        try:
+            _atomic_json(root / ("gpu-metric-capture" + suffix + ".json"),
+                         dict(artifacts=artifacts, errors=errors))
+        except OSError as error:
+            errors.append(str(error))
+        return errors
+
     def collect(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
-        self._ssh(
-            self.receiver_host,
-            ["bash", f"{self.remote_run_dir}/finish.sh"],
-            "COLLECTING",
-        )
-        self._ssh(
-            self.receiver_host,
-            ["python3", f"{self.remote_run_dir}/summarize.py"],
-            "COLLECTING",
-        )
+        metric_errors = []
+        try:
+            self._ssh(
+                self.receiver_host,
+                ["bash", f"{self.remote_run_dir}/finish.sh"],
+                "COLLECTING",
+            )
+            self._ssh(
+                self.receiver_host,
+                ["python3", f"{self.remote_run_dir}/summarize.py"],
+                "COLLECTING",
+            )
+        finally:
+            # Retain first finish/summarize failure even when both metrics are
+            # absent or malformed. Cleanup captures a second, distinct original.
+            if plan.pipeline_stage == "gpu":
+                metric_errors = self._capture_gpu_metric_originals(run_dir, "qths", "COLLECTING")
+        if metric_errors:
+            raise StageError("COLLECTING", ["collect", "gpu-metrics"], 1, "",
+                             "; ".join(metric_errors), "HARNESS_FAIL")
         qths_copy = run_dir / "qths"
         qths_copy.mkdir(exist_ok=True)
         qths_process_roles = [
@@ -3287,8 +3416,6 @@ class SshBackend:
             artifact_names = [
                 "pipeline.ready", "pipeline-worker.log", "reader.log",
                 "reader.exit", "input-writer.log", "input-writer.exit",
-                "gpu-pressure-writer-metrics.json",
-                "pipeline-worker-metrics.json",
                 "output-summary.json", "MANIFEST.sha256",
                 "resolved_observation.json", "ring_plan.json",
                 "unpacked.header", "output.header", "validation_report.json",
@@ -3433,6 +3560,7 @@ class SshBackend:
         diagnostic_errors: list[str] = []
         direct_result_unretrieved = False
         direct_ring_evidence_unretrieved = False
+        gpu_metric_evidence_unretrieved = False
         direct_removed_keys: list[str] = []
 
         def nonzero_diagnostic(
@@ -3474,12 +3602,13 @@ class SshBackend:
             diagnostic_root = run_dir / "qths-cleanup"
             diagnostic_root.mkdir(exist_ok=True)
             if self._pipeline_stage == "gpu":
+                gpu_metric_evidence_unretrieved = True
+                diagnostic_errors.extend(self._capture_gpu_metric_originals(run_dir, "qths-cleanup", "CLEANUP"))
                 diagnostic_names = [
                     "pipeline.ready", "reader.log", "reader.exit",
                     "pipeline-worker.log", "input-writer.log",
                     "input-writer.exit", "compute-ring.log",
                     "output-ring.log", "output-summary.json",
-                    "pipeline-worker-metrics.json",
                 ]
             else:
                 diagnostic_names = [
@@ -3548,6 +3677,11 @@ class SshBackend:
                 errors.append(repr(error))
             diagnostic_root = run_dir / "qths-cleanup"
             diagnostic_root.mkdir(exist_ok=True)
+            if self._pipeline_stage == "gpu":
+                metric_errors = self._capture_gpu_metric_originals(
+                    run_dir, "qths-cleanup", "CLEANUP", "-post-cleanup")
+                gpu_metric_evidence_unretrieved = bool(metric_errors)
+                diagnostic_errors.extend(metric_errors)
             for name in (
                 "raw-ring.process.json", "compute-ring.process.json",
                 "output-ring.process.json", "receiver.process.json",
@@ -3610,7 +3744,7 @@ class SshBackend:
                         errors.append("direct ring cleanup ownership remains UNKNOWN")
                         scoped_cleanup_succeeded = False
         if (self.remote_run_dir and not errors and not direct_result_unretrieved
-                and not direct_ring_evidence_unretrieved):
+                and not direct_ring_evidence_unretrieved and not gpu_metric_evidence_unretrieved):
             try:
                 completed = self._ssh(
                     self.receiver_host,
@@ -3643,10 +3777,11 @@ class SshBackend:
                                 else owned_rings if scoped_cleanup_succeeded else []),
             "capability_removed": capability_added and scoped_cleanup_succeeded,
             "retained_remote_run_dir": (
-                self.remote_run_dir if errors or direct_result_unretrieved or direct_ring_evidence_unretrieved else None
+                self.remote_run_dir if errors or direct_result_unretrieved or direct_ring_evidence_unretrieved or gpu_metric_evidence_unretrieved else None
             ),
             "direct_result_unretrieved": direct_result_unretrieved,
             "direct_ring_evidence_unretrieved": direct_ring_evidence_unretrieved,
+            "gpu_metric_evidence_unretrieved": gpu_metric_evidence_unretrieved,
             "errors": errors,
             "diagnostic_errors": diagnostic_errors,
             "CLEANUP_RESULT": "PASS" if not errors else "FAIL",
@@ -3820,6 +3955,61 @@ def _direct_result_requirements(plan: RatePlan) -> dict[tuple[str, ...], Any]:
     }
 
 
+def _drop_writer_accounting(writer: Any, planned_blocks: int,
+                            block_bytes: int, blocks_per_second: int) -> None:
+    """Validate the explicit fixed-window source, never infer missing metrics."""
+    if not isinstance(writer, dict):
+        raise ValueError("input_writer must be an object")
+    if (type(planned_blocks) is not int or planned_blocks <= 0
+            or type(block_bytes) is not int or block_bytes <= 0
+            or type(blocks_per_second) is not int or blocks_per_second <= 0):
+        raise ValueError("GPU source plan must specify positive block_count, compute_block_bytes and blocks_per_second")
+    counts = ("blocks_per_second", "planned_blocks", "offered_blocks", "attempted_blocks", "published_blocks",
+              "ring_full_dropped_blocks", "missed_deadline_blocks", "late_commit_blocks",
+              "published_bytes", "total_published_blocks", "total_published_bytes",
+              "priming_blocks", "priming_requested_blocks", "priming_output_ready_threshold",
+              "priming_output_ready_blocks", "active_elapsed_ns", "rate_window_ns",
+              "setup_elapsed_ns", "initialization_elapsed_ns", "priming_elapsed_ns", "drain_elapsed_ns")
+    errors = [name for name in counts
+              if type(writer.get(name)) is not int or not 0 <= writer[name] <= (1 << 64) - 1]
+    if errors:
+        raise ValueError("invalid input_writer counters: " + ", ".join(errors))
+    published, dropped, missed = (writer[name] for name in
+                                 ("published_blocks", "ring_full_dropped_blocks", "missed_deadline_blocks"))
+    required = dict(schema_version=1, writer_mode="drop-on-full", planned_blocks=planned_blocks,
+                    blocks_per_second=blocks_per_second,
+                    offered_blocks=planned_blocks, attempted_blocks=published+dropped,
+                    block_bytes=block_bytes, published_bytes=published*block_bytes,
+                    priming_requested_blocks=2, priming_blocks=2,
+                    priming_output_ready_threshold=1,
+                    total_published_blocks=published+2,
+                    total_published_bytes=(published+2)*block_bytes,
+                    rate_window_ns=writer["active_elapsed_ns"], eod_sent=True,
+                    source_failed=False, source_error="none", supervisor_cleanup_required=False,
+                    accounting_valid=True)
+    errors = [name for name, expected in required.items()
+              if type(writer.get(name)) is not type(expected) or writer[name] != expected]
+    if published+dropped+missed != planned_blocks:
+        errors.append("published+ring_full_dropped+missed_deadline != planned_blocks")
+    if writer["priming_output_ready_blocks"] < 1:
+        errors.append("priming_output_ready_blocks")
+    if writer["late_commit_blocks"] > published:
+        errors.append("late_commit_blocks")
+    elapsed = writer["active_elapsed_ns"]
+    if elapsed <= 0:
+        errors.append("active_elapsed_ns")
+    else:
+        for name, blocks in (("actual_payload_gbps", published), ("offered_payload_gbps", planned_blocks),
+                             ("attempted_payload_gbps", published+dropped)):
+            value = writer.get(name)
+            expected = blocks * block_bytes * 8 / elapsed
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value < 0 or not math.isclose(value, expected, rel_tol=1e-6, abs_tol=1e-12)):
+                errors.append(name)
+    if errors:
+        raise ValueError("invalid input_writer accounting: " + ", ".join(errors))
+
+
 def _validate_statistics(
     statistics: dict[str, Any], plan: RatePlan, expected_sample_prefix: str
 ) -> None:
@@ -3843,23 +4033,45 @@ def _validate_statistics(
 
     if plan.pipeline_stage == "gpu":
         pressure = derive_gpu_pressure_input(plan)
+        drop_mode = plan.gpu_writer_mode == "drop-on-full"
+        writer_metrics = statistics.get("input_writer", {})
+        active_blocks = pressure.block_count
+        total_blocks = pressure.block_count
+        if drop_mode:
+            try:
+                _drop_writer_accounting(writer_metrics, pressure.block_count,
+                                        plan.compute_block_bytes, pressure.blocks_per_second)
+                if writer_metrics["missed_deadline_blocks"] or writer_metrics["late_commit_blocks"]:
+                    raise ValueError("source cadence failed: missed_deadline_blocks="
+                                     f'{writer_metrics["missed_deadline_blocks"]}, late_commit_blocks='
+                                     f'{writer_metrics["late_commit_blocks"]}')
+                offered_target = pressure.bytes_per_second * 8 / 1_000_000_000
+                if (abs(writer_metrics["offered_payload_gbps"]-offered_target) / offered_target > .02
+                        or writer_metrics["active_elapsed_ns"] > pressure.duration_seconds * 1_020_000_000):
+                    raise ValueError("source cadence failed: offered_payload_gbps/active_elapsed_ns "
+                                     "outside 2% rate or 1.02 duration acceptance")
+            except ValueError as error:
+                raise StageError("COLLECTING", ["validate", "gpu-source"], 1,
+                                 json.dumps(statistics, sort_keys=True), str(error), "HARNESS_FAIL") from error
+            active_blocks = writer_metrics["published_blocks"]
+            total_blocks = writer_metrics["total_published_blocks"]
         planned_writer_gbps = (
             pressure.bytes_per_second * 8 / 1_000_000_000
         )
         required = {
             ("input_writer", "blocks_per_second"): pressure.blocks_per_second,
             ("input_writer", "planned_blocks"): pressure.block_count,
-            ("input_writer", "published_blocks"): pressure.block_count,
+            ("input_writer", "published_blocks"): active_blocks,
             ("input_writer", "block_bytes"): plan.compute_block_bytes,
-            ("input_writer", "published_bytes"): pressure.total_bytes,
+            ("input_writer", "published_bytes"): active_blocks * plan.compute_block_bytes,
             ("input_writer", "eod_sent"): True,
             ("gpu", "completed"): True,
             ("gpu", "metrics", "execution_mode"): expected_execution_mode,
             ("gpu", "metrics", "inflight_blocks"): expected_inflight_blocks,
-            ("gpu", "metrics", "blocks"): pressure.block_count,
-            ("gpu", "metrics", "input_bytes"): pressure.total_bytes,
+            ("gpu", "metrics", "blocks"): total_blocks,
+            ("gpu", "metrics", "input_bytes"): total_blocks * plan.compute_block_bytes,
             ("gpu", "metrics", "output_bytes"): (
-                pressure.block_count * plan.output_block_bytes
+                total_blocks * plan.output_block_bytes
             ),
             ("output", "exit_code"): 0,
         }
@@ -3868,6 +4080,11 @@ def _validate_statistics(
                 ("output", "consumer"): "dada_dbnull",
                 ("output", "zero_copy"): True,
                 ("output", "single_transfer"): True,
+            })
+        elif drop_mode:
+            required.update({
+                ("output", "consumer"): "dada_dbdisk",
+                ("output", "data_bytes"): total_blocks * plan.output_block_bytes,
             })
         mismatches = []
         for path, expected in required.items():
@@ -3880,7 +4097,6 @@ def _validate_statistics(
                     "expected": expected,
                     "actual": actual,
                 })
-        writer_metrics = statistics.get("input_writer", {})
         actual_writer_gbps = (
             writer_metrics.get("actual_payload_gbps")
             if isinstance(writer_metrics, dict) else None
@@ -3895,8 +4111,9 @@ def _validate_statistics(
             if isinstance(actual_writer_gbps, (int, float))
             and actual_writer_gbps > 0.0 else float("inf")
         )
+        performance_mismatches = []
         if rate_error > 0.02:
-            mismatches.append({
+            performance_mismatches.append({
                 "field": "input_writer.actual_payload_gbps",
                 "expected": f"within 2% of {planned_writer_gbps}",
                 "actual": actual_writer_gbps,
@@ -3907,7 +4124,7 @@ def _validate_statistics(
             or writer_elapsed_ns <= 0
             or writer_elapsed_ns > expected_elapsed_ns * 102 // 100
         ):
-            mismatches.append({
+            performance_mismatches.append({
                 "field": "input_writer.active_elapsed_ns",
                 "expected": f"in (0, {expected_elapsed_ns * 102 // 100}]",
                 "actual": writer_elapsed_ns,
@@ -3915,9 +4132,9 @@ def _validate_statistics(
         gpu_metrics = statistics.get("gpu", {}).get("metrics", {})
         if expected_execution_mode == "STAGED_PIPELINE":
             staged_required = {
-                "submitted_blocks": pressure.block_count,
-                "completed_blocks": pressure.block_count,
-                "published_blocks": pressure.block_count,
+                "submitted_blocks": total_blocks,
+                "completed_blocks": total_blocks,
+                "published_blocks": total_blocks,
                 "input_staging_bytes": 0,
                 "input_staging_copy_ns_total": 0,
                 "input_staging_copy_ns_max": 0,
@@ -3927,7 +4144,7 @@ def _validate_statistics(
                     plan.compute_ring_blocks * plan.compute_block_bytes
                 ),
                 "output_staging_bytes": (
-                    pressure.block_count * plan.output_block_bytes
+                    total_blocks * plan.output_block_bytes
                 ),
             }
             for name, expected in staged_required.items():
@@ -3942,7 +4159,7 @@ def _validate_statistics(
                         "actual": actual,
                     })
             mismatches.extend(_validate_staged_stream_metrics(
-                gpu_metrics, pressure.block_count,
+                gpu_metrics, total_blocks,
                 expected_inflight_blocks,
             ))
             registration_ns = (
@@ -3985,12 +4202,21 @@ def _validate_statistics(
                     "expected": "> 0",
                     "actual": actual,
                 })
+        if drop_mode and writer_metrics["ring_full_dropped_blocks"]:
+            performance_mismatches.append(dict(field="input_writer.ring_full_dropped_blocks",
+                                               expected=0, actual=writer_metrics["ring_full_dropped_blocks"]))
+        if not drop_mode:
+            mismatches.extend(performance_mismatches)
         if mismatches:
             raise StageError(
                 "COLLECTING", ["validate", "gpu-statistics"], 1,
                 json.dumps(statistics, sort_keys=True),
                 json.dumps(mismatches, sort_keys=True), "PRODUCT_FAIL",
             )
+        if performance_mismatches:
+            raise StageError("COLLECTING", ["validate", "gpu-performance"], 1,
+                             json.dumps(statistics, sort_keys=True),
+                             json.dumps(performance_mismatches, sort_keys=True), "PERFORMANCE_FAIL")
         return
     expected_receiver_records = plan.sender_group_count * plan.nant
     expected_unpack_records = plan.group_count * plan.nant
@@ -5477,6 +5703,20 @@ def compact_suite_run(suite_root: pathlib.Path, run_id: str,
     ))
     if worker_results:
         compact["worker_result_artifacts"] = worker_results
+    gpu_metrics = original_artifacts(tuple(
+        f"{root}/{stem}{suffix}.json"
+        for root, suffix in (("qths", ""), ("qths-cleanup", ""), ("qths-cleanup", "-post-cleanup"))
+        for stem in ("gpu-pressure-writer-metrics", "pipeline-worker-metrics")
+    ))
+    if gpu_metrics:
+        compact["gpu_metric_artifacts"] = gpu_metrics
+    gpu_finish = original_artifacts(tuple(
+        f"{root}/{stem}{suffix}.json"
+        for root, suffix in (("qths", ""), ("qths-cleanup", ""), ("qths-cleanup", "-post-cleanup"))
+        for stem in ("gpu-finish-result", "gpu-metric-capture")
+    ))
+    if gpu_finish:
+        compact["gpu_finish_artifacts"] = gpu_finish
     copy_artifacts = original_artifacts(tuple(
         f"{root}/{name}" for root in ("qths", "qths-cleanup")
         for name in ("worker.ready", "worker-argv.json", "worker-result.json")
@@ -5838,6 +6078,11 @@ def _actual_result_payload_gbps(result: dict[str, Any]) -> float:
     if pipeline_stage != "gpu" and senders:
         return sum(float(sender["actual_payload_gbps"]) for sender in senders)
     writer_metrics = result.get("statistics", {}).get("input_writer", {})
+    if pipeline_stage == "gpu" and plan.get("gpu_writer_mode") == "drop-on-full":
+        pressure = plan.get("gpu_input", {})
+        _drop_writer_accounting(writer_metrics, pressure.get("block_count"),
+                                plan.get("compute_block_bytes"), pressure.get("blocks_per_second"))
+        return float(writer_metrics["actual_payload_gbps"])
     if isinstance(writer_metrics, dict) and float(
         writer_metrics.get("actual_payload_gbps", 0.0)
     ) > 0.0:
@@ -5853,6 +6098,8 @@ def _actual_result_payload_gbps(result: dict[str, Any]) -> float:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aggregate-gbps", type=float, required=True)
+    parser.add_argument("--gpu-writer-mode", choices=("blocking", "drop-on-full"), default="blocking",
+                        help="GPU-only source: legacy blocking or fixed cadence with ring-full drops")
     parser.add_argument("--duration-seconds", type=float, default=10.0)
     parser.add_argument("--receiver-host", choices=("qths1", "qths2"), default="qths1")
     parser.add_argument("--start-lead-seconds", type=int, default=180,
@@ -6079,6 +6326,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         args.duration_seconds,
         compute_consumer=args.compute_consumer,
         pipeline_stage=args.pipeline_stage,
+        gpu_writer_mode=args.gpu_writer_mode,
         unpack_payload_storage=args.unpack_payload_storage,
         unpack_copy_mode=args.unpack_copy_mode,
         missing_wait_ms=args.missing_wait_ms if args.missing_wait_ms is not None else 200.0,
