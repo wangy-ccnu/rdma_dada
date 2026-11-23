@@ -11,11 +11,18 @@ rdma2dada --plan artifacts/resolved_observation.json
 ```
 
 Receiver device, destination MAC/IP/port, raw ring key, record size and block
-geometry come only from the resolved plan. Only `--recv-wr-num`,
-`--poll-batch`, `--poll-cpu` and `--debug` are runtime
-tuning options; no geometry-changing override exists.
+geometry come only from the resolved plan. `--recv-wr-num`, `--poll-batch`,
+`--poll-cpu`, `--debug` and `--diagnostics` do not override that geometry.
 `--preflight-only` validates the plan and receiver device without accessing the
 ring.
+
+`--diagnostics raw-ring-wait` enables `receiver_raw_wait` JSON lines on stdout
+from the existing main thread, with UTC and monotonic timestamps, accepted and
+published record counts, published block count, and successfully reposted WRs.
+Acquisition totals and maxima include calls that have returned; an acquisition
+still waiting for a PSRDADA block is reported separately with its monotonic start
+and elapsed time. Sampling runs once a second after startup and snapshots the
+counters before and after shutdown. This option is off by default.
 
 ## NIC flow filtering: current behavior and deferred extension
 

@@ -53,12 +53,15 @@ bool DirectComputeRingStore::Configure(DirectComputeBlockApi* api,
                                        std::string* error) {
     if (configured_)
         return Fail("direct compute store is already configured", error);
-    if (!api || api->BlockCount() != 48 || api->BlockCapacity() != capacity ||
+    const auto count = api ? api->BlockCount() : 0U;
+    if ((count != 48 && count != 75) || api->BlockCapacity() != capacity ||
         !capacity)
         return Fail(
-            "direct compute store requires actual 48-block ring and matching "
+            "direct compute store requires actual 48- or 75-block ring and matching "
             "capacity",
             error);
+    generations_.assign(static_cast<std::size_t>(count), 0U);
+    pending_.resize(static_cast<std::size_t>(count));
     api_ = api;
     capacity_ = capacity;
     timing_ = timing;
@@ -82,26 +85,26 @@ bool DirectComputeRingStore::Reserve(std::uint64_t sequence,
                                      std::string* error) {
     if (!configured_ || failed_ || tail_ || !lease ||
         sequence != next_sequence_ || !bytes || bytes > capacity_ ||
-        size_ >= 47)
+        size_ >= pending_.size() - 1)
         return Fail("invalid or exhausted direct compute reservation", error);
     // A failed/throwing Open may have acquired a physical buffer already.
     failed_ = true;
     statistics_.ownership_uncertain = true;
     std::chrono::steady_clock::time_point begin;
     if (timing_) begin = std::chrono::steady_clock::now();
-    std::uint64_t token = 48;
+    std::uint64_t token = pending_.size();
     std::uint8_t* data = api_->Open(&token, error);
     if (timing_) Record(&statistics_.reserve, begin);
     if (!data) return false;
-    if (token >= 48 ||
+    if (token >= pending_.size() ||
         generations_[token] == std::numeric_limits<std::uint64_t>::max())
         return Fail("invalid direct physical block token/generation", error);
     for (std::size_t i = 0; i < size_; ++i)
-        if (pending_[(head_ + i) % 48].lease.token == token)
+        if (pending_[(head_ + i) % pending_.size()].lease.token == token)
             return Fail("direct physical block still owned", error);
     AtfpDirectBlockLease result = {sequence, token, ++generations_[token], data,
                                    capacity_};
-    pending_[(head_ + size_) % 48] = Reservation{result, bytes};
+    pending_[(head_ + size_) % pending_.size()] = Reservation{result, bytes};
     ++size_;
     ++next_sequence_;
     ++statistics_.reserved_blocks;
@@ -134,7 +137,7 @@ bool DirectComputeRingStore::Publish(const AtfpDirectBlockLease& lease,
     const bool ok = api_->Close(bytes, error);
     if (timing_) Record(&statistics_.publish, begin);
     if (!ok) return false;
-    head_ = (head_ + 1) % 48;
+    head_ = (head_ + 1) % pending_.size();
     --size_;
     ++statistics_.published_blocks;
     statistics_.active_reservations = size_;

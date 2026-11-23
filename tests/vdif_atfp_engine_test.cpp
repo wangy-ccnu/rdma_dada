@@ -1206,8 +1206,8 @@ void TestParallelMissingFillMatchesSerial() {
     auto config = MakeConfig();
     config.reorder_horizon_groups = 2;
     if (!(serial.ConfigureDirectStore(&serial_store, &error) &&
+          serial.ConfigureParallelMissingFill(false, &error) &&
           parallel.ConfigureDirectStore(&parallel_store, &error) &&
-          parallel.ConfigureParallelMissingFill(true, &error) &&
           ConfigureObservedDirectTestWorkers(&serial, &error) &&
           ConfigureObservedDirectTestWorkers(&parallel, &error) &&
           serial.Prepare(config, MakePipeline(), MakeLayout(), &error) &&
@@ -1254,7 +1254,7 @@ void TestParallelMissingFillMatchesSerial() {
                a.prepare_missing.samples == 6 && b.prepare_missing.samples == 6 &&
                a.prepare_missing_zero_calls == 6 && b.prepare_missing_zero_calls == 6 &&
                a.prepare_missing_zero_bytes == 240 && b.prepare_missing_zero_bytes == 240,
-           "only blocks with missing payload dispatch zero workers and counters close");
+           "direct storage dispatches only missing blocks by default; serial overrides it");
     Expect(a.parse_workers.samples == b.parse_workers.samples &&
                a.copy_workers.samples == b.copy_workers.samples &&
                a.payload_copy.cached_bytes == b.payload_copy.cached_bytes &&

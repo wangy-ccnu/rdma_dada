@@ -18,7 +18,8 @@ struct Api : io::DirectComputeBlockApi {
     std::vector<std::vector<std::uint8_t>> published;
     std::uint64_t cursor = 0, closes = 0, blocks = 48, capacity = 64;
     bool fail_open = false, throw_open = false, fail_close = false;
-    Api() : buffers(48, std::vector<std::uint8_t>(64, 0xcd)) {}
+    explicit Api(std::uint64_t count = 48)
+        : buffers(count, std::vector<std::uint8_t>(64, 0xcd)), blocks(count) {}
     std::uint64_t BlockCount() const override { return blocks; }
     std::uint64_t BlockCapacity() const override { return capacity; }
     std::uint8_t* Open(std::uint64_t* token, std::string*) override {
@@ -29,7 +30,7 @@ struct Api : io::DirectComputeBlockApi {
     }
     bool Close(std::uint64_t bytes, std::string*) override {
         if (fail_close) return false;
-        const auto& buffer = buffers[closes % 48];
+        const auto& buffer = buffers[closes % blocks];
         published.emplace_back(buffer.begin(), buffer.begin() + bytes);
         ++closes;
         return true;
@@ -236,6 +237,36 @@ int main() {
                "48th open rejected before API");
         Expect(!store.Abort(&error) && api.closes == 0,
                "many-reservation abort leaves owner cleanup");
+    }
+    {
+        Api api(75);
+        io::DirectComputeRingStore store;
+        const bool ready = store.Configure(&api, 64, true, &error) &&
+                           store.BeginTransfer(&error);
+        Expect(ready, "75 physical blocks support the one-second window");
+        if (ready) {
+            std::vector<unpack::AtfpDirectBlockLease> leases(74);
+            for (unsigned i = 0; i < 74; ++i) {
+                const bool reserved = store.Reserve(i, 64, &leases[i], &error);
+                Expect(reserved, "74 simultaneous reservations are permitted");
+                if (reserved) leases[i].data[0] = static_cast<std::uint8_t>(i);
+            }
+            unpack::AtfpDirectBlockLease overflow = {};
+            Expect(!store.Reserve(74, 64, &overflow, &error) && api.cursor == 74,
+                   "75th simultaneous reservation cannot reach the API");
+            for (unsigned i = 0; i < 74; ++i) {
+                Expect(store.Publish(leases[i], 64, &error) &&
+                           api.published.back()[0] == i, "expanded window publishes FIFO");
+            }
+            for (unsigned i = 74; i < 77; ++i) {
+                unpack::AtfpDirectBlockLease lease = {};
+                const auto bytes = i == 76 ? 16U : 64U;
+                Expect(store.Reserve(i, bytes, &lease, &error) &&
+                           lease.token == i % 75 && store.Publish(lease, bytes, &error),
+                       "expanded store wraps and publishes compact tail");
+            }
+            Expect(api.closes == 77 && store.SafeForEod(), "expanded window reaches EOD");
+        }
     }
     if (failures) return 1;
     std::cout << "direct_compute_ring_store_test passed\n";

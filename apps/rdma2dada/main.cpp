@@ -25,13 +25,15 @@ namespace {
 PsrdadaRingBuf *g_ringbuf = NULL;
 volatile sig_atomic_t g_thread_exit = 0;
 bool g_debug_mode = false;
+bool g_raw_ring_wait_diagnostics = false;
 std::uint64_t g_record_bytes = 0;
 std::uint64_t g_committed_blocks = 0;
 std::uint64_t g_last_status_ns = 0;
+rdma_dada::io::rdma::RawRingWaitTracker g_raw_ring_wait;
 
-std::uint64_t MonotonicRawNs() {
+std::uint64_t ClockNs(clockid_t clock_id) {
     struct timespec value = {};
-    clock_gettime(CLOCK_MONOTONIC_RAW, &value);
+    clock_gettime(clock_id, &value);
     return static_cast<std::uint64_t>(value.tv_sec) * UINT64_C(1000000000) +
            static_cast<std::uint64_t>(value.tv_nsec);
 }
@@ -58,6 +60,43 @@ int AcquireRawBlock(RoCEv2Dada::DirectRawBlockLease *lease) {
     return 0;
 }
 
+int AcquireRawBlockWithDiagnostics(RoCEv2Dada::DirectRawBlockLease *lease) {
+    g_raw_ring_wait.Begin(ClockNs(CLOCK_MONOTONIC));
+    const int result = AcquireRawBlock(lease);
+    g_raw_ring_wait.Finish(ClockNs(CLOCK_MONOTONIC));
+    return result;
+}
+
+void EmitRawRingWaitDiagnostics(const RoCEv2Dada *receiver) {
+    const RoCEv2Dada::ReceiveStats stats = receiver
+        ? receiver->GetReceiveStats() : RoCEv2Dada::ReceiveStats{};
+    const rdma_dada::io::rdma::RawRingWaitSnapshot wait =
+        g_raw_ring_wait.Snapshot();
+    const std::uint64_t now_ns = ClockNs(CLOCK_MONOTONIC);
+    const std::uint64_t utc_ns = ClockNs(CLOCK_REALTIME);
+    char active_start[32] = "null";
+    if (wait.active())
+        snprintf(active_start, sizeof(active_start), "%" PRIu64,
+                 wait.active_start_ns);
+    printf("{\"record_type\":\"receiver_raw_wait\",\"utc_ns\":%" PRIu64
+           ",\"monotonic_ns\":%" PRIu64
+           ",\"raw_ring_wait_calls\":%" PRIu64
+           ",\"raw_ring_wait_completed\":%" PRIu64
+           ",\"raw_ring_wait_total_ns\":%" PRIu64
+           ",\"raw_ring_wait_max_ns\":%" PRIu64
+           ",\"raw_ring_wait_active_start_ns\":%s"
+           ",\"raw_ring_wait_active_elapsed_ns\":%" PRIu64
+           ",\"accepted_packets\":%" PRIu64
+           ",\"published_packets\":%" PRIu64
+           ",\"published_blocks\":%" PRIu64
+           ",\"reposted_wrs\":%" PRIu64 "}\n",
+           utc_ns, now_ns, wait.calls, wait.completed, wait.total_ns,
+           wait.max_ns, active_start, wait.ActiveElapsedNs(now_ns),
+           stats.accepted_packets, stats.published_packets,
+           stats.published_blocks, stats.reposted_wrs);
+    fflush(stdout);
+}
+
 int CommitRawBlock(std::uint64_t token, std::uint64_t valid_bytes) {
     if (!g_ringbuf) return -1;
     const rdma_dada::io::rdma::RawBlockTail tail =
@@ -71,7 +110,7 @@ int CommitRawBlock(std::uint64_t token, std::uint64_t valid_bytes) {
     }
     if (g_ringbuf->CommitWriteBlock(token, valid_bytes) != 0) return -1;
     ++g_committed_blocks;
-    const std::uint64_t now_ns = MonotonicRawNs();
+    const std::uint64_t now_ns = ClockNs(CLOCK_MONOTONIC_RAW);
     if (rdma_dada::io::rdma::ShouldEmitPeriodicReceiveStatus(g_debug_mode) &&
         (g_last_status_ns == 0U || now_ns - g_last_status_ns >=
              UINT64_C(2000000000))) {
@@ -101,6 +140,7 @@ void PrintHelp() {
     printf("  --poll-batch N    maximum CQ completions per poll (default: 32)\n");
     printf("  --poll-cpu CPU    direct receive thread CPU (default: unbound)\n");
     printf("  --debug           enable periodic ring status\n");
+    printf("  --diagnostics raw-ring-wait  emit raw ring wait JSONL\n");
     printf("  --preflight-only  validate direct receive geometry only\n");
     printf("  --help, -h\n");
     printf("Fixed direct path: one destination flow, one QP/CQ/thread, "
@@ -114,6 +154,7 @@ int ParseArgs(RoCEv2Dada::RdmaParam *param, char *plan_path,
         {"recv-wr-num", required_argument, NULL, 275},
         {"poll-batch", required_argument, NULL, 276},
         {"poll-cpu", required_argument, NULL, 277},
+        {"diagnostics", required_argument, NULL, 278},
         {"debug", no_argument, NULL, 271},
         {"plan", required_argument, NULL, 273},
         {"preflight-only", no_argument, NULL, 274},
@@ -139,6 +180,14 @@ int ParseArgs(RoCEv2Dada::RdmaParam *param, char *plan_path,
                     static_cast<unsigned int>(strtoul(optarg, NULL, 10));
                 break;
             case 277: explicit_poll_cpu = atoi(optarg); break;
+            case 278:
+                if (strcmp(optarg, "raw-ring-wait") != 0) {
+                    fprintf(stderr, "Error: unknown --diagnostics value: %s\n",
+                            optarg);
+                    return -1;
+                }
+                g_raw_ring_wait_diagnostics = true;
+                break;
             case 271: g_debug_mode = true; break;
             case 273:
                 strncpy(plan_path, optarg, plan_path_size - 1U);
@@ -255,6 +304,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (g_raw_ring_wait_diagnostics) EmitRawRingWaitDiagnostics(nullptr);
     g_ringbuf = new PsrdadaRingBuf();
     if (!g_ringbuf ||
         g_ringbuf->Init(static_cast<key_t>(resolved_plan.source.raw_key),
@@ -269,7 +319,8 @@ int main(int argc, char **argv) {
     }
 
     param.PrepareRawRingMemory = &PrepareRawRing;
-    param.AcquireRawBlockPtr = &AcquireRawBlock;
+    param.AcquireRawBlockPtr = g_raw_ring_wait_diagnostics
+        ? &AcquireRawBlockWithDiagnostics : &AcquireRawBlock;
     param.CommitRawBlockPtr = &CommitRawBlock;
     param.ReleaseRawRingMemory = &ReleaseRawRing;
     printf("[Main] Direct raw receiver: destination=%s:%s, record=%u, "
@@ -283,6 +334,7 @@ int main(int argc, char **argv) {
     RoCEv2Dada *receiver = new RoCEv2Dada(param);
     if (!receiver || receiver->Start() != 0) {
         fprintf(stderr, "Error: failed to start direct raw receiver\n");
+        if (g_raw_ring_wait_diagnostics) EmitRawRingWaitDiagnostics(receiver);
         delete receiver;
         g_ringbuf->SendEODAndDisconnect();
         delete g_ringbuf;
@@ -292,9 +344,14 @@ int main(int argc, char **argv) {
     printf("RDMA receiver running\nListening on: %s:%s (%s)\n",
            param.DAddr, param.dst_port, param.DMacAddr);
     fflush(stdout);
-    while (!g_thread_exit) sleep(1);
+    while (!g_thread_exit) {
+        if (g_raw_ring_wait_diagnostics) EmitRawRingWaitDiagnostics(receiver);
+        sleep(1);
+    }
 
+    if (g_raw_ring_wait_diagnostics) EmitRawRingWaitDiagnostics(receiver);
     const int stop_result = receiver->Stop();
+    if (g_raw_ring_wait_diagnostics) EmitRawRingWaitDiagnostics(receiver);
     delete receiver;
     const int eod_result = g_ringbuf->SendEODAndDisconnect();
     delete g_ringbuf;

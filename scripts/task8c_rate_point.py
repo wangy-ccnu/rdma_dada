@@ -14,6 +14,7 @@ import os
 import pathlib
 import re
 import shutil
+import shlex
 import subprocess
 import statistics
 import sys
@@ -23,9 +24,18 @@ from typing import Any, Iterable, Sequence
 
 import task8c_profiles
 import task8c_artifacts
+import task8c_raw_ring_occupancy as occupancy
+
 
 _DEFAULT_RECEIVER_HOST = "qths1"
 _QTP4_RECEIVER_HOST = "qtpulsar4"
+_QTP4_SINGLE_RAW_UNPACK_PROFILE = "one-second-60g"
+# raw blocks, physical compute blocks, logical compute blocks, skew reserve ms
+_QTP4_BUFFER_PROFILES = {_QTP4_SINGLE_RAW_UNPACK_PROFILE: (74, 75, 74, 780.0)}
+# groups per block, groups per second, and block-aligned missing horizon
+_QTP4_60G_GEOMETRY = (53, 3874, 795)
+# Coordinator, eight parse/copy workers, unused direct-mode writer slot.
+_QTP4_ONE_SECOND_EIGHT_WORKER_CPUS = "14,15,16,17,18,12,21,22,23,19"
 _RECEIVER_HOSTS = (_DEFAULT_RECEIVER_HOST, _QTP4_RECEIVER_HOST)
 _QTP4_ENDPOINT = {
     "device": "mlx5_0",
@@ -177,28 +187,47 @@ class RateRequest:
     experiment_name: str | None = None
     pipeline_profiler: str = "none"
     receiver_host: str = _DEFAULT_RECEIVER_HOST
+    direct_unpack_nt: bool = False
+    qtp4_buffer_profile: str | None = None
+    allow_numa_file_cache: bool = False
+    unpack_missing_fill_mode: str | None = None
     same_host_sender_cpus: tuple[int, ...] | None = None
     sender_backend: str = "SENDMMSG"
 
     def validate(self) -> None:
         if self.sender_backend not in ("SENDMMSG", "RAW_PACKET"):
             raise ValueError("unsupported sender backend")
+        single_raw_unpack = self.qtp4_buffer_profile == _QTP4_SINGLE_RAW_UNPACK_PROFILE
+        if self.qtp4_buffer_profile is not None and not single_raw_unpack:
+            raise ValueError("unsupported qtp4 unpack profile")
+        if not single_raw_unpack and (self.direct_unpack_nt or self.allow_numa_file_cache
+                                       or self.unpack_missing_fill_mode is not None):
+            raise ValueError("direct NT and its diagnostics require the qtp4 60G unpack profile")
+        if single_raw_unpack and (
+            self.receiver_host != _QTP4_RECEIVER_HOST or self.pipeline_stage != "unpack"
+            or self.sender_backend != "RAW_PACKET" or self.same_host_sender_cpus != (12,)
+            or not self.direct_unpack_nt or self.compute_consumer != "dbnull"
+            or self.unpack_missing_fill_mode not in (None, "parallel", "serial")
+        ):
+            raise ValueError("60G profile requires qtpulsar4 ATFP direct NT unpack/dbnull "
+                             "and one RAW_PACKET sender on CPU12")
         if self.sender_backend == "RAW_PACKET" and (
             self.receiver_host != _QTP4_RECEIVER_HOST
-            or self.pipeline_stage != "receive"
+            or (self.pipeline_stage != "receive" and not single_raw_unpack)
             or self.same_host_sender_cpus is None
             or self.aggregate_gbps * 4194 / 4128 > 100
         ):
             raise ValueError("RAW_PACKET requires pinned qtpulsar1 senders, "
-                             "qtpulsar4 receive-only, "
+                             "qtpulsar4 receive or the 60G unpack profile, "
                              "and at most 100 Gb/s on wire")
         if self.same_host_sender_cpus is not None:
             cpus = self.same_host_sender_cpus
             if (self.receiver_host != _QTP4_RECEIVER_HOST
-                    or self.pipeline_stage != "receive" or self.compute_consumer != "dbnull"
+                    or (self.pipeline_stage != "receive" and not single_raw_unpack)
+                    or self.compute_consumer != "dbnull"
                     or (self.sender_source_port_101, self.sender_source_port_102)
                     != (45871, 55871)):
-                raise ValueError("same-host senders require qtpulsar4 receive-only with dbnull "
+                raise ValueError("same-host senders require qtpulsar4 receive or unpack with dbnull "
                                  "and fixed source ports 45871,55871")
             allowed_counts = (1, 2) if self.sender_backend == "RAW_PACKET" else (2,)
             if (len(cpus) not in allowed_counts
@@ -208,8 +237,21 @@ class RateRequest:
                                  "or one CPU for RAW_PACKET")
         if self.receiver_host not in _RECEIVER_HOSTS:
             raise ValueError("unsupported receiver_host")
-        if self.receiver_host == _QTP4_RECEIVER_HOST and self.pipeline_stage != "receive":
-            raise ValueError("qtpulsar4 supports only receive tests")
+        if (self.receiver_host == _QTP4_RECEIVER_HOST and self.pipeline_stage != "receive"
+                and not single_raw_unpack):
+            raise ValueError("qtpulsar4 supports receive or the 60G unpack profile only")
+        if single_raw_unpack and (
+            (self.aggregate_gbps, self.duration_seconds, self.unpack_start_delay_seconds,
+             self.missing_wait_ms, self.station_skew_reserve_ms) != (60, 60, 1, 200, 200)
+            or self.worker_cpu_list != _QTP4_ONE_SECOND_EIGHT_WORKER_CPUS
+            or (self.receiver_poll_cpu, self.sink_cpu_list,
+                self.numa_node, self.ingress_numa_node, self.processing_numa_node,
+                self.receiver_poll_batch, self.receiver_wr_num,
+                self.sender_source_port_101, self.sender_source_port_102,
+                self.batch_packets) != (13, "20", 1, None, None, 32, 1024, 45871, 55871, 16)
+        ):
+            raise ValueError("60G profile requires verified duration, preparation, "
+                             "window inputs, CPU/NUMA, poll/WR, batch and source ports")
         if (
             not math.isfinite(self.aggregate_gbps)
             or not math.isfinite(self.duration_seconds)
@@ -424,6 +466,10 @@ class RatePlan:
     sender_source_port_102: int | None = None
     profile_evidence: dict[str, Any] = dataclasses.field(default_factory=dict)
     receiver_host: str = _DEFAULT_RECEIVER_HOST
+    direct_unpack_nt: bool = False
+    qtp4_buffer_profile: str | None = None
+    allow_numa_file_cache: bool = False
+    unpack_missing_fill_mode: str | None = None
     same_host_sender_cpus: tuple[int, ...] | None = None
     sender_backend: str = "SENDMMSG"
 
@@ -960,6 +1006,12 @@ def compile_rate_plan(
     try:
         observation = json.loads(template_path.read_text())
         _select_receiver_endpoint(observation, request.receiver_host)
+        if request.qtp4_buffer_profile is not None:
+            raw_count, compute_count, logical_count, _ = _QTP4_BUFFER_PROFILES[request.qtp4_buffer_profile]
+            observation["blocks"].update(
+                groups_per_block=_QTP4_60G_GEOMETRY[0], raw_ring_blocks=raw_count,
+                compute_ring_blocks=compute_count, window_blocks=logical_count,
+            )
         wire_reference = pathlib.Path(observation["wire"]["profile"])
         if not wire_reference.is_absolute():
             observation["wire"]["profile"] = runtime_path(
@@ -1032,14 +1084,29 @@ def compile_rate_plan(
             "HARNESS_FAIL",
         )
     groups_per_block = bootstrap.records_per_block // bootstrap.nant
+    skew_reserve_ms = request.station_skew_reserve_ms
+    if request.qtp4_buffer_profile is not None:
+        _, _, logical_count, skew_reserve_ms = _QTP4_BUFFER_PROFILES[request.qtp4_buffer_profile]
+        expected_groups_per_block, expected_pacing, expected_horizon = _QTP4_60G_GEOMETRY
+        if (bootstrap.nant, bootstrap.nchan, bootstrap.npol,
+                bootstrap.record_bytes, bootstrap.payload_bytes,
+                groups_per_block, packets_per_second) != (
+                    469, 4, 1, 4128, 4096, expected_groups_per_block, expected_pacing):
+            raise StageError("CONFIG_READY", ["validate", "qtp4-buffer-profile"], 1, "",
+                             "buffer profile does not match the expected block and pacing geometry")
     window_blocks, reorder_horizon_groups = _window_blocks_for_horizon(
         request.aggregate_gbps,
         request.missing_wait_ms,
-        request.station_skew_reserve_ms,
+        skew_reserve_ms,
         bootstrap.nant,
         bootstrap.record_bytes,
         groups_per_block,
     )
+    if request.qtp4_buffer_profile is not None and (
+        window_blocks != logical_count or reorder_horizon_groups != expected_horizon
+    ):
+        raise StageError("CONFIG_READY", ["validate", "qtp4-buffer-profile"], 1, "",
+                         "logical window or missing-packet horizon does not match profile")
     observation["blocks"]["window_blocks"] = window_blocks
     group_period_ps = int(
         bootstrap.resolved_plan["resolved"]["group_period_ps"]
@@ -1073,6 +1140,11 @@ def compile_rate_plan(
     plan = dataclasses.replace(
         plan, reorder_horizon_groups=reorder_horizon_groups,
         receiver_host=request.receiver_host,
+        direct_unpack_nt=request.direct_unpack_nt,
+        qtp4_buffer_profile=request.qtp4_buffer_profile,
+        allow_numa_file_cache=request.allow_numa_file_cache,
+        unpack_missing_fill_mode=((request.unpack_missing_fill_mode or "parallel")
+                                  if request.direct_unpack_nt else None),
         worker_cpu_list=request.worker_cpu_list,
         gpu_worker_cpu=request.gpu_worker_cpu,
         sink_cpu_list=request.sink_cpu_list,
@@ -1087,13 +1159,14 @@ def compile_rate_plan(
         preparation_groups=preparation_groups,
         packets_per_second=packets_per_second,
         missing_wait_ms=request.missing_wait_ms,
-        station_skew_reserve_ms=request.station_skew_reserve_ms,
+        station_skew_reserve_ms=skew_reserve_ms,
         sender_source_port=request.sender_source_port,
         sender_source_port_101=request.sender_source_port_101,
         sender_source_port_102=request.sender_source_port_102,
         same_host_sender_cpus=request.same_host_sender_cpus,
         sender_backend=request.sender_backend,
     )
+    _validate_atfp_unpack_header(plan)
     profile_evidence: dict[str, Any]
     if request.baseline_profile_path is not None:
         try:
@@ -1588,6 +1661,16 @@ raise SystemExit(exit_code)
 '''
 
 
+def _validate_atfp_unpack_header(plan: RatePlan) -> None:
+    if plan.direct_unpack_nt:
+        header = plan.artifact_files.get("unpacked.header", b"").split(b"\0", 1)[0]
+        orders = [line.split()[1:] for line in header.splitlines()
+                  if line.split()[:1] == [b"ORDER"]]
+        if orders != [[b"ATFP"]]:
+            raise ValueError("direct NT profile requires an ATFP unpacked header")
+
+
+
 def build_qths_bundle(
     plan: RatePlan,
     remote_run_dir: str,
@@ -1598,15 +1681,33 @@ def build_qths_bundle(
     ethtool_path: str = "ethtool",
     pipeline_profiler: str = "none",
     nsys_path: str = "/usr/local/cuda-12.8/bin/nsys",
+    raw_ring_occupancy: bool = False,
 ) -> dict[str, str | bytes]:
     if not plan.artifact_files:
         raise ValueError("compiler artifact bundle is required")
+    _validate_atfp_unpack_header(plan)
     if pipeline_profiler not in ("none", "nsys"):
         raise ValueError("pipeline_profiler must be none or nsys")
     if pipeline_profiler != "none" and plan.pipeline_stage != "gpu":
         raise ValueError("pipeline profiler requires gpu pipeline_stage")
     if pipeline_profiler == "nsys" and not pathlib.PurePosixPath(nsys_path).is_absolute():
         raise ValueError("nsys_path must be absolute")
+    with_buffer_diagnostics = plan.qtp4_buffer_profile is not None
+    if with_buffer_diagnostics:
+        layout = _QTP4_BUFFER_PROFILES.get(plan.qtp4_buffer_profile)
+        expected_horizon = _QTP4_60G_GEOMETRY[2]
+        if (not layout or not raw_ring_occupancy or plan.reorder_horizon_groups != expected_horizon
+                or (plan.raw_ring_blocks, plan.compute_ring_blocks,
+                    plan.source.get("blocks", {}).get("window_blocks")) != layout[:3]):
+            raise ValueError("qtp4 buffer profile does not match the resolved rings/window/horizon")
+    if raw_ring_occupancy and (
+        plan.receiver_host != _QTP4_RECEIVER_HOST or not plan.direct_unpack_nt
+        or plan.pipeline_stage != "unpack" or not with_buffer_diagnostics
+        or int(plan.raw_key, 16) != 0x00D2
+    ):
+        raise ValueError("raw ring occupancy requires the qtpulsar4 direct NT raw ring at 00d2")
+    if plan.direct_unpack_nt != with_buffer_diagnostics:
+        raise ValueError("direct NT requires the 60G unpack profile")
     if plan.pipeline_stage == "gpu":
         return _build_gpu_qths_bundle(
             plan, remote_run_dir, dada_db_path, dbdisk_path, dbnull_path,
@@ -1615,6 +1716,24 @@ def build_qths_bundle(
     receive_only = plan.pipeline_stage == "receive"
     full_gpu_pipeline = plan.uses_pipeline_worker
     qtp4 = plan.receiver_host == _QTP4_RECEIVER_HOST
+    direct_nt = plan.direct_unpack_nt
+    if direct_nt and (
+        not qtp4 or plan.pipeline_stage != "unpack" or plan.compute_consumer != "dbnull"
+        or plan.compute_ring_blocks != 75 or plan.compute_key != "00d4"
+    ):
+        raise ValueError("direct NT requires qtpulsar4 unpack/dbnull and the verified 75-block compute ring at 00d4")
+    if direct_nt and plan.payload_bytes != 4096:
+        raise ValueError("this qtpulsar4 direct NT acceptance requires 4096-byte payloads")
+    nt_options = [
+        "--payload-storage", "direct-compute-ring", "--copy-mode", "non-temporal",
+        "--result-json", f"{remote_run_dir}/worker-result.json",
+    ] if direct_nt else []
+    if direct_nt:
+        mode = plan.unpack_missing_fill_mode or "parallel"
+        if mode not in ("serial", "parallel"):
+            raise ValueError("unsupported direct NT missing-fill mode")
+        nt_options += ["--missing-fill-mode", mode]
+    nt_shell = (" " + " ".join(map(shlex.quote, nt_options))) if nt_options else ""
     consumer_key = (
         plan.raw_key if receive_only
         else plan.output_key if full_gpu_pipeline
@@ -1625,6 +1744,8 @@ def build_qths_bundle(
     receiver_args = ""
     if plan.receiver_poll_cpu is not None:
         receiver_args += f" --poll-cpu {plan.receiver_poll_cpu}"
+    if with_buffer_diagnostics:
+        receiver_args += " --diagnostics raw-ring-wait"
     capture_nic_counters = '''#!/usr/bin/env python3
 import datetime
 import json
@@ -1725,7 +1846,7 @@ if value.get("schema_version") != 1 or int(value.get("pid", 0)) <= 0:
     if plan.sink_cpu_list is not None:
         sink_prefix += f"/usr/bin/taskset -c {plan.sink_cpu_list} "
     if plan.compute_consumer == "dbnull":
-        quiet = "" if receive_only else " -q"
+        quiet = "" if receive_only or direct_nt else " -q"
         reader_start = f'''{sink_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/reader.exit" {sink_prefix}{dbnull_path} -k {consumer_key} -s -z{quiet} >"$run_dir/reader.log" 2>&1 &
 echo $! >"$run_dir/reader.pid"'''
     else:
@@ -1809,6 +1930,8 @@ report_readiness_failure() {
             " --diagnostics missing-per-second"
             if plan.unpack_missing_per_second else ""
         )
+        if with_buffer_diagnostics:
+            worker_diagnostics += " --diagnostics timing"
         pre_timeline_policy = (
             " --pre-timeline-policy discard"
             if plan.unpack_start_delay_seconds else ""
@@ -1821,8 +1944,10 @@ report_readiness_failure() {
             f" --thread-cpus {plan.worker_cpu_list}"
             if plan.worker_cpu_list is not None else ""
         )
-        worker_start = f'''rm -f "$run_dir/worker.ready"
-{processing_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/worker.exit" {worker_program} --plan "$run_dir/resolved_observation.json" --reorder-horizon-groups {plan.reorder_horizon_groups} --ready-file "$run_dir/worker.ready"{worker_diagnostics}{pre_timeline_policy}{fixed_packet_rate}{thread_cpus} >"$run_dir/worker.log" 2>&1 &
+        worker_reset = ' "$run_dir/worker-result.json"' if direct_nt else ""
+        worker_intent = 'touch "$run_dir/worker.launching"\n' if qtp4 else ""
+        worker_start = f'''{worker_intent}rm -f "$run_dir/worker.ready"{worker_reset}
+{processing_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/worker.exit" {worker_program} --plan "$run_dir/resolved_observation.json" --reorder-horizon-groups {plan.reorder_horizon_groups} --ready-file "$run_dir/worker.ready"{worker_diagnostics}{pre_timeline_policy}{fixed_packet_rate}{thread_cpus}{nt_shell} >"$run_dir/worker.log" 2>&1 &
 echo $! >"$run_dir/worker.pid"
 for _ in $(seq 1 300); do
   if ! kill -0 "$(cat "$run_dir/worker.pid")" 2>/dev/null; then
@@ -1830,7 +1955,7 @@ for _ in $(seq 1 300); do
     exit 1
   fi
   if [[ -f "$run_dir/worker.ready" ]]; then
-    /usr/bin/python3 "$run_dir/validate_worker_ready.py" "$run_dir/worker.ready" {plan.config_id} {plan.geometry_id} {plan.window_bytes}
+    /usr/bin/python3 "$run_dir/validate_worker_ready.py" "$run_dir/worker.ready" {plan.config_id} {plan.geometry_id} {0 if direct_nt else plan.window_bytes}
     break
   fi
   sleep 0.1
@@ -1858,6 +1983,20 @@ done
 '''
     reader_intent = 'touch "$run_dir/reader.launching"' if qtp4 else ""
     receiver_intent = 'touch "$run_dir/receiver.launching"' if qtp4 else ""
+    occupancy_start = f'''
+    touch "$run_dir/raw-occupancy.launching"
+    /usr/bin/python3 -B "$run_dir/supervise.py" "$run_dir/raw-occupancy.exit" /usr/bin/python3 -B "$run_dir/task8c_raw_ring_occupancy.py" "$run_dir" {plan.duration_seconds} --blocks {plan.raw_ring_blocks} >"$run_dir/raw-occupancy.log" 2>&1 &
+    echo $! >"$run_dir/raw-occupancy.pid"
+    for _ in $(seq 1 50); do
+      [[ -f "$run_dir/raw-occupancy.ready" || -f "$run_dir/raw-occupancy.exit" ]] && break
+      sleep 0.1
+    done
+    if [[ ! -f "$run_dir/raw-occupancy.ready" || -f "$run_dir/raw-occupancy.exit" ]]; then
+      echo "raw ring occupancy startup failed" >&2
+      report_readiness_failure raw-occupancy
+      exit 1
+    fi
+''' if raw_ring_occupancy else ""
     start = f"""#!/usr/bin/env bash
 set -euo pipefail
 run_dir={remote_run_dir}
@@ -1875,6 +2014,7 @@ echo $! >"$run_dir/receiver.pid"
 for _ in $(seq 1 300); do
 {readiness_checks}
   if grep -q 'Receive threads ready' "$run_dir/receiver.log"; then
+{occupancy_start}
     touch "$run_dir/pipeline.ready"
     exit 0
   fi
@@ -1896,12 +2036,28 @@ exit 1
   fi
   kill -TERM "$pid"
 fi'''
+    occupancy_stop = 'touch "$run_dir/raw-occupancy.stop"' if raw_ring_occupancy else ""
+    occupancy_finish = '''
+for _ in $(seq 1 50); do
+  [[ -f "$run_dir/raw-occupancy.exit" ]] && break
+  sleep 0.1
+done
+if [[ ! -f "$run_dir/raw-occupancy.exit" ]] ||
+   [[ "$(cat "$run_dir/raw-occupancy.exit")" != 0 ]] ||
+   [[ ! -s "$run_dir/raw-ring-occupancy.json" ]]; then
+  echo "raw ring occupancy evidence could not be finalized" >&2
+  tail -n 40 "$run_dir/raw-occupancy.log" >&2
+  exit 1
+fi
+''' if raw_ring_occupancy else ""
     finish = f"""#!/usr/bin/env bash
 set -euo pipefail
 run_dir={remote_run_dir}
 attempts=${{TASK8C_WAIT_ATTEMPTS:-300}}
 wait_sleep=${{TASK8C_WAIT_SLEEP:-0.1}}
+{occupancy_stop}
 /usr/bin/python3 "$run_dir/capture_nic_counters.py" {receiver_device} {ethtool_path} "$run_dir/nic-after.json"
+{occupancy_finish}
 {receiver_stop}
 for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " if full_gpu_pipeline else ""}reader; do
   pid=$(cat "$run_dir/$name.pid")
@@ -1990,7 +2146,7 @@ run_dir={remote_run_dir}
 status=0
 attempts=${{TASK8C_WAIT_ATTEMPTS:-100}}
 wait_sleep=${{TASK8C_WAIT_SLEEP:-0.1}}
-for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " if full_gpu_pipeline else ""}reader raw-ring {"compute-ring " if not receive_only else ""}{"output-ring" if full_gpu_pipeline else ""}; do
+for name in {"raw-occupancy " if raw_ring_occupancy else ""}receiver {"worker " if not receive_only else ""}{"pipeline-worker " if full_gpu_pipeline else ""}reader raw-ring {"compute-ring " if not receive_only else ""}{"output-ring" if full_gpu_pipeline else ""}; do
   {guard_ring_stop}
   file="$run_dir/$name.pid"
   {guard_missing_pid}
@@ -2087,12 +2243,15 @@ summary = {{
             worker_argv += ["--thread-cpus", plan.worker_cpu_list]
         if plan.unpack_missing_per_second:
             worker_argv += ["--diagnostics", "missing-per-second"]
+        if with_buffer_diagnostics:
+            worker_argv += ["--diagnostics", "timing"]
         if plan.unpack_start_delay_seconds:
             worker_argv += ["--pre-timeline-policy", "discard"]
         if plan.packets_per_second:
             worker_argv += [
                 "--groups-per-second", str(plan.packets_per_second)
             ]
+        worker_argv += nt_options
     bundle: dict[str, str | bytes] = dict(plan.artifact_files)
     bundle.update({
         "supervise.py": supervise,
@@ -2111,6 +2270,9 @@ summary = {{
             dict(key=plan.raw_key, blocks=plan.raw_ring_blocks,
                  block_bytes=plan.raw_block_bytes, header_bytes=4096),
         ]
+        if "compute" in plan.topology.rings:
+            rings.append(dict(key=plan.compute_key, blocks=plan.compute_ring_blocks,
+                              block_bytes=plan.compute_block_bytes, header_bytes=4096))
         bundle["unpack_direct_ipc.py"] = pathlib.Path(__file__).with_name(
             "unpack_direct_ipc.py"
         ).read_bytes()
@@ -2122,6 +2284,10 @@ for ring in {rings!r}:
         ring_footprint(ring, {{'max_readers': 8, 'header_buffers': 8}})
     )
 """
+    if raw_ring_occupancy:
+        bundle["task8c_raw_ring_occupancy.py"] = pathlib.Path(__file__).with_name(
+            "task8c_raw_ring_occupancy.py"
+        ).read_bytes()
     return bundle
 
 
@@ -2482,10 +2648,12 @@ class SshBackend:
             "/usr/local/cuda-12.8/bin/nsys"
         ),
         receiver_host: str = _DEFAULT_RECEIVER_HOST,
+        raw_ring_occupancy: bool = False,
     ) -> None:
         if receiver_host not in _RECEIVER_HOSTS:
             raise ValueError("unsupported receiver_host")
         self.receiver_host = receiver_host
+        self.raw_ring_occupancy = raw_ring_occupancy
         self.transport = transport or SubprocessTransport()
         self.project_root = pathlib.Path(project_root)
         self.qths_binary_dir = pathlib.Path(
@@ -2511,6 +2679,8 @@ class SshBackend:
         self._sender_config_evidence: list[dict[str, Any]] = []
         self._compute_consumer = "dbdisk"
         self._pipeline_stage = "full"
+        self._direct_unpack_nt = False
+        self._qtp4_buffer_diagnostics = False
         self._psrdada_paths = {
             "dada_db": "dada_db",
             "dada_dbdisk": "dada_dbdisk",
@@ -2593,7 +2763,9 @@ class SshBackend:
             raise ValueError("plan receiver host does not match SSH backend")
         if self.receiver_host == _QTP4_RECEIVER_HOST:
             receiver = plan.source["receiver"]
-            if plan.pipeline_stage != "receive" or any(
+            if (plan.pipeline_stage != "receive"
+                and not (plan.pipeline_stage == "unpack" and plan.direct_unpack_nt
+                         and plan.qtp4_buffer_profile == _QTP4_SINGLE_RAW_UNPACK_PROFILE)) or any(
                 receiver.get(key) != value for key, value in _QTP4_ENDPOINT.items()
             ):
                 raise ValueError("qtpulsar4 stage or endpoint does not match the plan")
@@ -2663,6 +2835,7 @@ class SshBackend:
             self._diagnostic_paths["ethtool"],
             self.pipeline_profiler,
             str(self.nsys_path),
+            raw_ring_occupancy=self.raw_ring_occupancy,
         ).items():
             path = qths_root / name
             if isinstance(content, bytes):
@@ -2725,6 +2898,26 @@ class SshBackend:
                 "ENV_BLOCKED",
             )
 
+    def _probe_raw_occupancy_memory(self, plan: RatePlan) -> dict[str, Any]:
+        memory = self._ssh(
+            self.receiver_host,
+            ["/usr/bin/python3", "-B",
+             f"{self.remote_run_dir}/task8c_raw_ring_occupancy.py", "--probe-memory"],
+            "CONFIG_READY", check=False,
+        )
+        if memory.returncode:
+            raise StageError("CONFIG_READY", memory.args, memory.returncode,
+                             memory.stdout, memory.stderr, "HARNESS_FAIL")
+        try:
+            return occupancy.validate_memory(
+                json.loads(memory.stdout), plan.raw_block_bytes, plan.compute_block_bytes,
+                raw_blocks=plan.raw_ring_blocks, compute_blocks=plan.compute_ring_blocks,
+                allow_file_cache=plan.allow_numa_file_cache,
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            raise StageError("CONFIG_READY", memory.args, 1, memory.stdout,
+                             str(error), "ENV_BLOCKED") from error
+
     def prepare_configs(
         self,
         plan: RatePlan,
@@ -2747,6 +2940,18 @@ class SshBackend:
             if usable.returncode:
                 raise StageError("CONFIG_READY", usable.args, usable.returncode,
                                  usable.stdout, usable.stderr, "ENV_BLOCKED")
+        if self.raw_ring_occupancy:
+            probe = self._ssh(self.receiver_host, ["test", "-x", occupancy.DBMETRIC],
+                              "CONFIG_READY", check=False)
+            checksum = self._ssh(self.receiver_host, ["sha256sum", occupancy.DBMETRIC],
+                                 "CONFIG_READY", check=False)
+            if (probe.returncode or checksum.returncode
+                    or checksum.stdout.split()[:1] != [occupancy.DBMETRIC_SHA256]):
+                raise StageError(
+                    "CONFIG_READY", checksum.args, 1, checksum.stdout,
+                    "preflighted dada_dbmetric unavailable or SHA256 mismatch",
+                    "ENV_BLOCKED",
+                )
         for tool in required_psrdada_tools:
             self._psrdada_paths[tool] = self._resolve_psrdada_tool(tool)
         if self.pipeline_profiler == "nsys":
@@ -2888,6 +3093,9 @@ class SshBackend:
                 )
             qths_hashes[f"{self.receiver_host}:{path.name}"] = local_sha
         hashes = dict(qths_hashes)
+        occupancy_memory = (
+            self._probe_raw_occupancy_memory(plan) if self.raw_ring_occupancy else {}
+        )
         hashes.update(probe_hashes)
         hashes.update(self._transfer_sender_configs(bundle_root))
         sender_name = _sender_binary_name(plan.sender_backend)
@@ -2978,6 +3186,9 @@ class SshBackend:
                 "sample": "none",
                 "cpuctxsw": "none",
             }
+        if self.raw_ring_occupancy:
+            binary_hashes[f"{self.receiver_host}:dada_dbmetric"] = occupancy.DBMETRIC_SHA256
+            binary_paths[f"{self.receiver_host}:dada_dbmetric"] = occupancy.DBMETRIC
         for tool in required_psrdada_tools:
             tool_path = self._psrdada_paths[tool]
             output = self._ssh(
@@ -3031,6 +3242,8 @@ class SshBackend:
             ).stdout
         return {
             "config_sha": hashes,
+            **({"raw_ring_occupancy_memory": occupancy_memory}
+               if self.raw_ring_occupancy else {}),
             "binary_sha": binary_hashes,
             "binary_path": binary_paths,
             "source_ports": [item[2] for item in self._sender_endpoints],
@@ -3173,6 +3386,8 @@ class SshBackend:
     def start_pipeline(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
         self._compute_consumer = plan.compute_consumer
         self._pipeline_stage = plan.pipeline_stage
+        self._direct_unpack_nt = plan.direct_unpack_nt
+        self._qtp4_buffer_diagnostics = plan.qtp4_buffer_profile is not None
         if self.receiver_host == _QTP4_RECEIVER_HOST:
             probe = self._ssh(
                 self.receiver_host,
@@ -3249,7 +3464,8 @@ class SshBackend:
                 error.exit_code,
                 error.stdout,
                 error.stderr,
-                "PRODUCT_FAIL",
+                "HARNESS_FAIL" if self.raw_ring_occupancy and
+                "raw ring occupancy startup failed" in error.stderr else "PRODUCT_FAIL",
             ) from error
         readiness: dict[str, Any] = {
             "rings": list(self._rings_acquired),
@@ -3271,6 +3487,40 @@ class SshBackend:
                     "PIPELINE_READY", ["parse", "worker.ready"], 1,
                     worker_ready_completed.stdout, repr(error), "HARNESS_FAIL",
                 ) from error
+            if plan.direct_unpack_nt:
+                child = self._ssh(
+                    self.receiver_host, ["cat", f"{self.remote_run_dir}/worker.child.pid"],
+                    "PIPELINE_READY",
+                )
+                groups_per_block = plan.records_per_block // plan.nant
+                expected_ready = {
+                    "pid": int(child.stdout.strip()),
+                    "input_key": int(plan.raw_key, 16),
+                    "output_key": int(plan.compute_key, 16),
+                    "payload_storage": "direct-compute-ring",
+                    "window_bytes": 0,
+                    "window_groups": plan.source["blocks"]["window_blocks"] * groups_per_block,
+                    "raw_record_bytes": plan.record_bytes,
+                    "records_per_raw_block": plan.records_per_block,
+                    "raw_block_bytes": plan.raw_block_bytes,
+                    "compute_block_bytes": plan.compute_block_bytes,
+                    "thread_cpus": [int(cpu) for cpu in (plan.worker_cpu_list or "").split(",")
+                                    if cpu],
+                }
+                copy_mode = worker_ready.get("payload_copy", {})
+                storage = worker_ready.get("storage", {})
+                if (any(worker_ready.get(key) != value for key, value in expected_ready.items())
+                    or not isinstance(storage, dict)
+                    or storage.get("missing_fill_mode") != (plan.unpack_missing_fill_mode or "parallel")
+                    or not isinstance(copy_mode, dict)
+                    or any(copy_mode.get(key) != "non-temporal" for key in
+                           ("requested_mode", "effective_mode"))):
+                    raise StageError(
+                        "PIPELINE_READY", ["validate", "direct-nt-worker-ready"], 1,
+                        worker_ready_completed.stdout,
+                        json.dumps(dict(expected_ready, **{"storage.missing_fill_mode": plan.unpack_missing_fill_mode or "parallel"})),
+                        "PRODUCT_FAIL",
+                    )
             readiness.update({
                 "worker_ready": worker_ready,
                 "worker_affinity": affinity_completed.stdout.strip(),
@@ -3676,6 +3926,10 @@ class SshBackend:
                 "worker.log", "worker.ready", "worker-affinity.txt",
                 "worker-argv.json", "unpacked.header",
             ))
+        if plan.direct_unpack_nt:
+            artifact_names.append("worker-result.json")
+        if self.raw_ring_occupancy:
+            artifact_names.append("raw-ring-occupancy.json")
         if plan.compute_consumer == "dbnull":
             artifact_names.append("reader.exit")
         if plan.uses_pipeline_worker:
@@ -3697,6 +3951,47 @@ class SshBackend:
             statistics = parse_receive_statistics(
                 receiver_log, summary, (qths_copy / "reader.log").read_text()
             )
+        elif plan.direct_unpack_nt:
+            _validate_atfp_unpack_header(plan)
+            compiled_header = plan.artifact_files["unpacked.header"]
+            collected_header = (qths_copy / "unpacked.header").read_bytes()
+            if collected_header != compiled_header:
+                raise StageError(
+                    "COLLECTING", ["validate", "unpacked.header"], 1,
+                    hashlib.sha256(collected_header).hexdigest(),
+                    "collected unpacked.header conflicts with compiled ATFP header",
+                    "PRODUCT_FAIL",
+                )
+            native_result = json.loads((qths_copy / "worker-result.json").read_text())
+            worker = json.loads((qths_copy / "worker.process.json").read_text())
+            argv = worker.get("argv", [])
+            flags = {
+                "--payload-storage": "direct-compute-ring", "--copy-mode": "non-temporal",
+                "--result-json": f"{self.remote_run_dir}/worker-result.json",
+            }
+            flags["--missing-fill-mode"] = plan.unpack_missing_fill_mode or "parallel"
+            if not isinstance(argv, list) or any(
+                argv.count(key) != 1 or argv[argv.index(key) + 1:argv.index(key) + 2] != [value]
+                for key, value in flags.items()
+            ):
+                raise StageError("COLLECTING", ["validate", "worker-process-argv"], 1,
+                                 json.dumps(worker), json.dumps(flags), "HARNESS_FAIL")
+            statistics = {
+                "receiver": dict(_parse_receiver_statistics(receiver_log),
+                                 eod="[Main] Writer shutdown complete" in receiver_log),
+                "unpack": {
+                    "native_result": native_result, "worker_pid": worker.get("pid"),
+                    "compute_layout": {
+                        "effective": "ATFP",
+                        "compiled_header_sha256": hashlib.sha256(compiled_header).hexdigest(),
+                        "collected_header_sha256": hashlib.sha256(collected_header).hexdigest(),
+                    },
+                },
+                "compute": dict(
+                    _parse_dbnull_summary(summary, summary_name),
+                    transferred_bytes=_dbnull_transfer_bytes((qths_copy / "reader.log").read_text()),
+                ),
+            }
         else:
             pipeline_worker_log = ""
             if plan.uses_pipeline_worker:
@@ -3716,6 +4011,24 @@ class SshBackend:
         if plan.uses_pipeline_worker:
             statistics.setdefault("gpu", {})["metrics"] = json.loads(
                 (qths_copy / "pipeline-worker-metrics.json").read_text()
+            )
+        if self.raw_ring_occupancy:
+            path = qths_copy / "raw-ring-occupancy.json"
+            try:
+                raw = path.read_bytes()
+                evidence = json.loads(raw)
+                validated = occupancy.summarize(
+                    evidence["samples"], plan.duration_seconds, plan.raw_ring_blocks
+                )
+                if any(evidence.get(key) != value for key, value in validated.items()):
+                    raise ValueError("raw occupancy metadata does not match its samples")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                raise StageError(
+                    "COLLECTING", ["validate", "raw-ring-occupancy"], 1, "",
+                    str(error), "HARNESS_FAIL",
+                ) from error
+            statistics["raw_ring_occupancy"] = dict(
+                evidence, evidence_sha256=hashlib.sha256(raw).hexdigest()
             )
         statistics["nic"] = nic_counter_evidence(
             json.loads((qths_copy / "nic-before.json").read_text()),
@@ -3750,6 +4063,7 @@ class SshBackend:
     def cleanup(self, resources: RunResources, run_dir: pathlib.Path) -> dict[str, Any]:
         errors: list[str] = []
         diagnostic_errors: list[str] = []
+        remote_diagnostics_retained = None
         guarded_sender_errors = self._cleanup_guarded_senders()
         errors.extend(guarded_sender_errors)
         if (self._same_host_sender_cpus is not None
@@ -3824,6 +4138,11 @@ class SshBackend:
                     "worker.log", "worker.ready", "worker-affinity.txt",
                     "worker-argv.json", "compute-ring.log",
                 ))
+            if self._direct_unpack_nt:
+                diagnostic_names.append("unpacked.header")
+            if self._qtp4_buffer_diagnostics:
+                diagnostic_names.extend(("worker-result.json", "raw-ring-occupancy.json",
+                                         "raw-ring-occupancy.partial.json"))
             if self._compute_consumer == "dbnull":
                 diagnostic_names.append("reader.exit")
             if self._pipeline_stage == "full" and self._compute_consumer == "dbnull":
@@ -3877,6 +4196,10 @@ class SshBackend:
                 "worker.process.json", "pipeline-worker.process.json",
                 "reader.process.json", "input-writer.process.json",
             ]
+            if self._direct_unpack_nt:
+                process_names.append("worker-result.json")
+            if self.raw_ring_occupancy:
+                process_names.extend(("raw-occupancy.process.json", "raw-occupancy.log"))
             for name in process_names:
                 try:
                     completed = self.transport.run(
@@ -3891,8 +4214,43 @@ class SshBackend:
                         diagnostic_errors.append(diagnostic)
                 except Exception as error:
                     diagnostic_errors.append(repr(error))
+            if self._qtp4_buffer_diagnostics:
+                # Preserve both sides of a failed stop without replacing the
+                # earlier copy if transport to the later snapshot fails.
+                after = run_dir / "qths-cleanup-after"
+                after.mkdir(exist_ok=True)
+                for name in ("receiver.log", "worker-result.json", "raw-ring-occupancy.json",
+                             "raw-ring-occupancy.partial.json"):
+                    try:
+                        completed = self.transport.run(self._scp_argv(
+                            f"{self.receiver_host}:{self.remote_run_dir}/{name}", str(after / name)
+                        ), "CLEANUP", check=False)
+                        if completed.returncode:
+                            diagnostic_errors.append(nonzero_diagnostic(completed))
+                            (after / name).unlink(missing_ok=True)
+                    except Exception as error:
+                        diagnostic_errors.append(repr(error))
+                        (after / name).unlink(missing_ok=True)
+                complete_name = "raw-ring-occupancy.json"
+                occupancy_saved = (after / complete_name).is_file()
+                if not occupancy_saved and (after / "raw-ring-occupancy.partial.json").is_file():
+                    # Partial exists even when the full file was written. Only
+                    # substitute it if the apparently missing full file was
+                    # absent, rather than lost in transport.
+                    try:
+                        absent = self._ssh(self.receiver_host, [
+                            "/usr/bin/test", "!", "-e", f"{self.remote_run_dir}/{complete_name}"
+                        ], "CLEANUP", check=False)
+                        occupancy_saved = absent.returncode == 0
+                    except Exception as error:
+                        diagnostic_errors.append(repr(error))
+                if (not (after / "receiver.log").is_file()
+                        or not (after / "worker-result.json").is_file()
+                        or not occupancy_saved):
+                    remote_diagnostics_retained = self.remote_run_dir
         if self.remote_run_dir and not (self._qtp4_prepare_attempted and errors) \
-                and (not self._requires_run_dir_ownership or self.receiver_host in self._owned_run_hosts):
+                and (not self._requires_run_dir_ownership or self.receiver_host in self._owned_run_hosts) \
+                and remote_diagnostics_retained is None:
             try:
                 completed = self._ssh(
                     self.receiver_host,
@@ -3929,6 +4287,8 @@ class SshBackend:
             "errors": errors,
             "diagnostic_errors": diagnostic_errors,
             "CLEANUP_RESULT": "PASS" if not errors else "FAIL",
+            **({"remote_diagnostics_retained": remote_diagnostics_retained}
+               if remote_diagnostics_retained is not None else {}),
         }
 
 
@@ -4115,6 +4475,70 @@ def _validate_staged_stream_metrics(
     return mismatches
 
 
+def _validate_direct_nt_result(plan: RatePlan, result: Any, worker_pid: Any) -> None:
+    groups_per_block = plan.records_per_block // plan.nant
+    blocks = (plan.group_count + groups_per_block - 1) // groups_per_block
+    records = plan.group_count * plan.nant
+    emitted_bytes = records * plan.payload_bytes
+    expected = {
+        "schema_version": 1, "pid": worker_pid,
+        "config_id": plan.config_id, "geometry_id": plan.geometry_id,
+        "input_key": int(plan.raw_key, 16), "output_key": int(plan.compute_key, 16),
+        "payload_storage": "direct-compute-ring", "ok": True, "input_eod": True, "eod": True,
+        "expected_groups": plan.group_count, "emitted_bytes": emitted_bytes,
+        "station_ids": plan.source["observation"]["station_ids"],
+        "station_accepted_packets": [plan.group_count] * plan.nant,
+        "station_highest_ordinals": [plan.group_count - 1] * plan.nant,
+    }
+    expected_storage = {
+        "payload_storage": "direct-compute-ring", "private_payload_bytes": 0,
+        "direct_active_reservations": 0, "direct_adapter_active_reservations": 0,
+        "direct_reserved_blocks": blocks, "direct_published_blocks": blocks,
+        "direct_ownership_uncertain": False, "fail_stop_owner_cleanup_required": False,
+        "received_records": records, "accepted_packets": records, "expected_station_packets": records,
+        "duplicate_packets": 0, "late_packets": 0, "missing_station_packets": 0,
+        "emitted_bytes": emitted_bytes, "emitted_blocks": blocks,
+    }
+    expected_storage["missing_fill_mode"] = plan.unpack_missing_fill_mode or "parallel"
+    mismatches: set[str] = set()
+
+    def check(actual: Any, fields: dict[str, Any], prefix: str = "") -> None:
+        actual = actual if isinstance(actual, dict) else {}
+        for name, value in fields.items():
+            if type(actual.get(name)) is not type(value) or actual[name] != value:
+                mismatches.add(prefix + name)
+
+    result = result if isinstance(result, dict) else {}
+    storage = result.get("storage")
+    accepted = storage.get("accepted_packets") if isinstance(storage, dict) else None
+    copy_bytes = accepted * plan.payload_bytes if type(accepted) is int and accepted >= 0 else -1
+    expected_storage["payload_copy_bytes"] = copy_bytes
+    copy = result.get("payload_copy")
+    check(result, expected)
+    check(storage, expected_storage, "storage.")
+    check(copy, {
+        "requested_mode": "non-temporal", "effective_mode": "non-temporal",
+        "cached_bytes": 0, "nt_bytes": copy_bytes,
+    }, "payload_copy.")
+    fence_count = copy.get("store_fence_count") if isinstance(copy, dict) else None
+    if type(fence_count) is not int or (
+        (copy_bytes > 0 and fence_count <= 0) or (copy_bytes == 0 and fence_count != 0)
+    ):
+        mismatches.add("payload_copy.store_fence_count")
+    if type(worker_pid) is not int or worker_pid <= 0:
+        mismatches.add("pid")
+    if mismatches:
+        count_fields = {
+            "station_accepted_packets", "station_highest_ordinals", "storage.received_records",
+            "storage.accepted_packets", "storage.missing_station_packets",
+        }
+        raise StageError(
+            "COLLECTING", ["validate", "direct-nt-worker-result"], 1,
+            json.dumps(result, sort_keys=True), json.dumps(sorted(mismatches)),
+            "PERFORMANCE_FAIL" if mismatches <= count_fields else "PRODUCT_FAIL",
+        )
+
+
 def _validate_statistics(
     statistics: dict[str, Any], plan: RatePlan, expected_sample_prefix: str,
     *, actual_sent_packets: int | None = None,
@@ -4297,7 +4721,7 @@ def _validate_statistics(
         ("receiver", "cq_errors"): 0,
     }
     allow_preparation_loss = bool(plan.unpack_start_delay_seconds) and not (
-        strict_receive
+        strict_receive or plan.direct_unpack_nt
     )
     if not allow_preparation_loss:
         required.update({
@@ -4316,6 +4740,13 @@ def _validate_statistics(
             if type(published) is int and published >= 0:
                 required[("raw", "transferred_bytes")] = published * plan.record_bytes
             required[("receiver", "eod")] = True
+    elif plan.direct_unpack_nt:
+        native = statistics.get("unpack", {})
+        _validate_direct_nt_result(plan, native.get("native_result"), native.get("worker_pid"))
+        required.update({
+            ("receiver", "eod"): True,
+            ("compute", "transferred_bytes"): expected_data_bytes,
+        })
     else:
         required.update({
             ("unpack", "records"): expected_unpack_records,
@@ -5337,7 +5768,7 @@ class RatePointController:
 
 _EVIDENCE_LINE = re.compile(
     r"(?:^\s*\{.*\}\s*$|Receive summary:|Direct receive summary:|"
-    r"VDIF unpack statistics:|VDIF unpack station statistics:|"
+    r"VDIF unpack statistics:|VDIF unpack station statistics:|VDIF unpack storage:|"
     r"bytes transferred in |Writer shutdown complete|"
     r"VDIF missing per second:|transfer (?:opened|completed)|\bEOD\b|"
     r"\b(?:ERROR|WARNING|WARN|FAIL|FATAL)\b|Could not |"
@@ -5514,21 +5945,113 @@ def _compact_evidence(run_dir: pathlib.Path, result: dict[str, Any]) -> str:
             continue
         keep_complete_failure_log = (
             result.get("TEST_RESULT") != "PASS"
-            and path.name == "pipeline-worker.log"
+            and (path.name == "pipeline-worker.log"
+                 or (path.name == "worker.log"
+                     and result.get("plan", {}).get("same_host_sender_cpus") is not None))
         )
         for line in source_lines:
             if line and (keep_complete_failure_log or _EVIDENCE_LINE.search(line)):
                 lines.append(f"[{relative}] {line}")
-    for relative_name in (
+    json_sources = [
         "qths/pipeline-worker-metrics.json",
         "qths-cleanup/pipeline-worker-metrics.json",
-    ):
+    ]
+    if result.get("plan", {}).get("direct_unpack_nt"):
+        json_sources.extend((
+            "qths/worker.ready", "qths/worker-argv.json", "qths/worker-result.json",
+            "qths-cleanup/worker.ready", "qths-cleanup/worker-argv.json",
+            "qths-cleanup/worker-result.json",
+        ))
+        for relative_name in (
+            "observation-artifacts/unpacked.header", "qths/unpacked.header",
+            "qths-cleanup/unpacked.header",
+        ):
+            path = run_dir / relative_name
+            if path.is_file():
+                header = path.read_bytes().split(b"\0", 1)[0].decode("ascii", errors="replace")
+                for line in header.splitlines():
+                    lines.append(f"[{relative_name}] {line}")
+    for relative_name in json_sources:
         path = run_dir / relative_name
         if not path.is_file():
             continue
         for line in path.read_text(errors="replace").splitlines():
             lines.append(f"[{relative_name}] {line}")
     return "\n".join(lines) + "\n"
+
+
+def _compact_buffer_diagnostics(run_dir: pathlib.Path, result: dict[str, Any]) -> dict[str, Any]:
+    def records(path: pathlib.Path, kind: str) -> list[dict[str, Any]]:
+        found = []
+        try:
+            with path.open(errors="replace") as stream:
+                for line in stream:
+                    if not line.lstrip().startswith("{"):
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue  # A process may be killed mid-record.
+                    if isinstance(row, dict) and row.get("record_type") == kind:
+                        found.append(row)
+        except OSError:
+            pass
+        return found
+
+    directories = [run_dir / name for name in ("qths-cleanup-after", "qths-cleanup", "qths")]
+
+    def pick_json(*names: str) -> dict[str, Any] | None:
+        for name in names:
+            for directory in directories:
+                value = _load_json_file(directory / name, None)
+                if isinstance(value, dict):
+                    return value
+        return None
+
+    sender_progress = {}
+    for path in sorted(run_dir.glob("sender*.log")):
+        samples = records(path, "sender_progress")
+        if samples:
+            sender_progress[path.stem] = samples
+    receiver = max((records(directory / "receiver.log", "receiver_raw_wait")
+                    for directory in directories), key=len)
+    plan = result.get("plan", {})
+    def physical_delta(before: dict[str, Any] | None,
+                       after: dict[str, Any] | None) -> dict[str, Any] | None:
+        if before is None or after is None:
+            return None
+        try:
+            nic = nic_counter_evidence(before, after)
+        except (ValueError, KeyError, TypeError):
+            return None
+        return {
+            "interface": nic["interface"], "rdma_device": nic["rdma_device"],
+            "before_utc": before.get("captured_utc"), "after_utc": after.get("captured_utc"),
+            "ethtool_delta": {
+                name: value for name, value in nic["delta"]["ethtool"].items()
+                if name.endswith("_phy") or name in ("rx_out_of_buffer", "rx_steer_missed_packets")
+            },
+        }
+
+    return {
+        "timeline": {
+            "planned_start_utc": result.get("preparation", {}).get("start_utc"),
+            "groups_per_second": plan.get("packets_per_second"),
+            "preparation_groups": plan.get("preparation_groups"),
+        },
+        "sender_progress": sender_progress,
+        "receiver_raw_wait": receiver or None,
+        "raw_ring_occupancy": pick_json("raw-ring-occupancy.json", "raw-ring-occupancy.partial.json"),
+        "unpack": pick_json("worker-result.json"),
+        **({
+            "receiver_nic_physical": physical_delta(pick_json("nic-before.json"),
+                                                    pick_json("nic-after.json")),
+            "sender_nic_physical": {"qtpulsar1": physical_delta(
+                _load_json_file(run_dir / "qtpulsar1/sender-nic-before.json", None),
+                _load_json_file(run_dir / "qtpulsar1/sender-nic-after.json", None),
+            )},
+        } if plan.get("same_host_sender_cpus") is not None else {}),
+    }
 
 
 def _write_failure_debug(suite_root: pathlib.Path, run_id: str,
@@ -5632,6 +6155,33 @@ def compact_suite_run(suite_root: pathlib.Path, run_id: str,
             if isinstance(value, dict):
                 stages.append(value)
     compact = dict(result)
+    result_plan = result.get("plan", {})
+    if result_plan.get("qtp4_buffer_profile") is not None:
+        diagnostics = _compact_buffer_diagnostics(run_dir, result)
+        compact["buffer_diagnostics"] = diagnostics
+        if compact.get("TEST_RESULT") == "PASS":
+            def has_data(samples: list[dict[str, Any]]) -> bool:
+                return any(type(sample.get("accepted_packets")) is int
+                           and sample["accepted_packets"] > 0 for sample in samples)
+
+            sender_progress = diagnostics["sender_progress"]
+            sender_count = expected_sender_process_count(
+                int(result_plan.get("nant", 2)), result_plan.get("same_host_sender_cpus")
+            )
+            timing = (diagnostics["unpack"] or {}).get("timing_diagnostics") or {}
+            missing = [name for name, valid in (
+                ("sender_progress", len(sender_progress) == sender_count and all(
+                    has_data(samples) for samples in sender_progress.values())),
+                ("receiver_raw_wait", has_data(diagnostics["receiver_raw_wait"] or [])),
+                ("raw_ring_occupancy", (diagnostics["raw_ring_occupancy"] or {}).get("complete") is True),
+                ("unpack_timing", timing.get("enabled") is True and timing.get("available") is True),
+            ) if not valid]
+            if missing:
+                compact["TEST_RESULT"] = "HARNESS_FAIL"
+                compact["failure"] = StageError(
+                    "ARTIFACT_COMPACTION", ["validate", "qtp4-buffer-diagnostics"], 1,
+                    "", "missing or incomplete diagnostic streams: " + ", ".join(missing),
+                ).as_dict()
     profiling = _compact_profiler_artifacts(suite_root, run_dir, run_id)
     if profiling is not None:
         compact["profiling"] = profiling
@@ -5639,7 +6189,7 @@ def compact_suite_run(suite_root: pathlib.Path, run_id: str,
     manifest_plan = manifest.get("plan")
     binary_sha = manifest.get("config", {}).get("binary_sha")
     if (
-        result.get("TEST_RESULT") == "PASS"
+        compact.get("TEST_RESULT") == "PASS"
         and isinstance(manifest_plan, dict)
         and isinstance(binary_sha, dict)
         and binary_sha
@@ -5921,6 +6471,16 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aggregate-gbps", type=float, required=True)
     parser.add_argument("--receiver-host", choices=_RECEIVER_HOSTS, default=_DEFAULT_RECEIVER_HOST)
+    parser.add_argument("--direct-unpack-nt", action="store_true",
+                        help="qtpulsar4 unpack only: non-temporal direct compute-ring writes")
+    parser.add_argument("--unpack-missing-fill-mode", choices=("serial", "parallel"),
+                        help="60G unpack profile only; defaults to parallel")
+    parser.add_argument("--qtp4-buffer-profile", choices=tuple(_QTP4_BUFFER_PROFILES),
+                        help="one-second-60g ATFP unpack with one RAW_PACKET sender")
+    parser.add_argument("--allow-numa-file-cache", action="store_true",
+                        help="one-second-60g only: count a conservative NUMA1 file-cache estimate")
+    parser.add_argument("--raw-ring-occupancy", action="store_true",
+                        help="sample the owned qtpulsar4 raw ring with dada_dbmetric")
     parser.add_argument("--duration-seconds", type=float, default=10.0)
     parser.add_argument(
         "--missing-wait-ms",
@@ -6184,6 +6744,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         experiment_name=args.experiment_name,
         pipeline_profiler=args.pipeline_profiler,
         receiver_host=args.receiver_host,
+        direct_unpack_nt=args.direct_unpack_nt,
+        qtp4_buffer_profile=args.qtp4_buffer_profile,
+        allow_numa_file_cache=args.allow_numa_file_cache,
+        unpack_missing_fill_mode=(args.unpack_missing_fill_mode or "parallel"
+                                  if args.qtp4_buffer_profile is not None
+                                  else args.unpack_missing_fill_mode),
     )
     if args.baseline_profile is not None:
         try:
@@ -6248,6 +6814,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         sender_binary_dir=args.sender_binary_dir,
         pipeline_profiler=args.pipeline_profiler,
         receiver_host=request.receiver_host,
+        raw_ring_occupancy=args.raw_ring_occupancy or request.qtp4_buffer_profile is not None,
     )
     default_result_id = result_directory_name(request)
     if args.preflight_only:
@@ -6274,6 +6841,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 sender_binary_dir=args.sender_binary_dir,
                 pipeline_profiler=args.pipeline_profiler,
                 receiver_host=request.receiver_host,
+                raw_ring_occupancy=args.raw_ring_occupancy or request.qtp4_buffer_profile is not None,
             ),
             args.result_root,
             args.warmup_runs,

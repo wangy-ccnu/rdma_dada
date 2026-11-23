@@ -1,5 +1,6 @@
 #include "rdma_dada/io/rdma/receive_policy.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -27,6 +28,39 @@ DestinationUdpFilter BuildDestinationUdpFilter(
 
 bool ShouldEmitPeriodicReceiveStatus(bool debug_mode) {
     return debug_mode;
+}
+
+void RawRingWaitTracker::Begin(std::uint64_t now_ns) {
+    // The odd sequence only covers publishing the update, never the wait.
+    sequence_.fetch_add(1U);
+    active_start_ns_.store(now_ns);
+    calls_.store(calls_.load() + 1U);
+    sequence_.fetch_add(1U);
+}
+
+void RawRingWaitTracker::Finish(std::uint64_t now_ns) {
+    const std::uint64_t start_ns = active_start_ns_.load();
+    const std::uint64_t elapsed = now_ns >= start_ns ? now_ns - start_ns : 0U;
+    sequence_.fetch_add(1U);
+    completed_.store(completed_.load() + 1U);
+    total_ns_.store(total_ns_.load() + elapsed);
+    max_ns_.store(std::max(max_ns_.load(), elapsed));
+    active_start_ns_.store(0U);
+    sequence_.fetch_add(1U);
+}
+
+RawRingWaitSnapshot RawRingWaitTracker::Snapshot() const {
+    // Keep sequence and payload accesses sequentially consistent so the two
+    // matching even generations bound a coherent snapshot on any architecture.
+    for (;;) {
+        const std::uint64_t before = sequence_.load();
+        if (before % 2U != 0U) continue;
+        const RawRingWaitSnapshot snapshot = {
+            calls_.load(), completed_.load(), total_ns_.load(), max_ns_.load(),
+            active_start_ns_.load()
+        };
+        if (sequence_.load() == before) return snapshot;
+    }
 }
 
 RawBlockTail ClassifyRawBlockTail(std::uint64_t block_bytes,

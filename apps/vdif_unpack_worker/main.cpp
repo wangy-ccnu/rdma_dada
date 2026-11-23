@@ -543,14 +543,18 @@ bool ValidateRingCapacities(WorkerRuntime* runtime, ipcio_t* input_data,
         if (error) *error = message.str();
         return false;
     }
-    if (IsDirect(*runtime) &&
-        (runtime->pipeline_config.compute_ring_blocks != 48U ||
-         ipcbuf_get_nbufs(reinterpret_cast<ipcbuf_t*>(
-             runtime->output_hdu->data_block)) != 48U)) {
-        if (error)
-            *error =
-                "direct-compute-ring requires actual 48-block compute ring";
-        return false;
+    if (IsDirect(*runtime)) {
+        const auto compute_count = runtime->pipeline_config.compute_ring_blocks;
+        if ((compute_count != 48U && compute_count != 75U) ||
+            ipcbuf_get_nbufs(reinterpret_cast<ipcbuf_t*>(
+                runtime->output_hdu->data_block)) != compute_count ||
+            ipcbuf_get_nbufs(reinterpret_cast<ipcbuf_t*>(input_data)) !=
+                runtime->pipeline_config.raw_ring_blocks) {
+            if (error)
+                *error = "direct-compute-ring requires actual raw/compute block counts "
+                         "to match the plan (48 or 75 compute blocks)";
+            return false;
+        }
     }
     return true;
 }
@@ -991,7 +995,7 @@ void PrintUsage(const char* program) {
               << " [--pre-timeline-policy discard]"
               << " [--groups-per-second GROUPS]"
               << " [--thread-cpus COORDINATOR,WORKER...,WRITER]\n"
-              << "Missing fill defaults to serial; parallel requires direct-compute-ring payload storage.\n";
+              << "Missing fill defaults to parallel for direct-compute-ring and serial for window-copy.\n";
 }
 
 }  // namespace
@@ -1065,6 +1069,9 @@ int main(int argc, char** argv) {
         PrintUsage(argv[0]);
         return EXIT_FAILURE;
     }
+    if (!missing_fill_mode_selected)
+        parallel_missing_fill =
+            payload_storage == unpack::AtfpPayloadStorage::DirectComputeRing;
 
     WorkerRuntime runtime;
     rdma_dada::ResolvedObservationPlan resolved_plan;

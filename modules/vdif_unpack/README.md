@@ -54,11 +54,11 @@ logical 33-block reorder window and configured horizon remain unchanged.
 The coordinator reserves and publishes FIFO blocks only after workers finish;
 workers never publish. Direct mode allocates no private payload window.
 
-Missing payloads are zero-filled serially by default. With direct storage,
-`--missing-fill-mode parallel` lets the existing worker pool zero disjoint
-antenna slices. The coordinator still decides which data is missing, waits for
-all workers, and publishes in order. The output layout, reorder window and
-missing-packet rules are unchanged.
+Direct storage fills missing payloads in parallel by default, using the existing
+worker pool on disjoint antenna slices. Use `--missing-fill-mode serial` for
+a serial control. Window-copy always uses serial zero fill. The coordinator
+still decides which data is missing, waits for all workers, and publishes in
+order. The output layout, reorder window and missing-packet rules are unchanged.
 
 Direct mode also accepts `--copy-mode non-temporal` on x86-64 SSE2. Variable
 payloads use an aligned streamed body plus cached edges and worker-local

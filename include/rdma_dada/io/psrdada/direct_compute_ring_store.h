@@ -1,6 +1,6 @@
 #pragma once
 #include "rdma_dada/modules/vdif_unpack/vdif_atfp_engine.h"
-#include <array>
+#include <vector>
 
 namespace rdma_dada {
 namespace io {
@@ -52,8 +52,8 @@ private:
     std::uint64_t capacity_, next_sequence_;
     std::size_t head_, size_;
     bool configured_, failed_, timing_, tail_;
-    std::array<std::uint64_t, 48> generations_;
-    std::array<Reservation, 48> pending_;
+    std::vector<std::uint64_t> generations_;
+    std::vector<Reservation> pending_;
     DirectComputeStoreStatistics statistics_;
 };
 }  // namespace psrdada

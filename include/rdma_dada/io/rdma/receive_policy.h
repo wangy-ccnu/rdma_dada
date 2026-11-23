@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -38,6 +39,37 @@ DestinationUdpFilter BuildDestinationUdpFilter(
     std::uint16_t destination_port);
 
 bool ShouldEmitPeriodicReceiveStatus(bool debug_mode);
+
+struct RawRingWaitSnapshot {
+    std::uint64_t calls;
+    std::uint64_t completed;
+    std::uint64_t total_ns;
+    std::uint64_t max_ns;
+    std::uint64_t active_start_ns;
+
+    bool active() const { return calls != completed; }
+    std::uint64_t ActiveElapsedNs(std::uint64_t now_ns) const {
+        return active() && now_ns >= active_start_ns
+            ? now_ns - active_start_ns : 0U;
+    }
+};
+
+// One writer brackets consecutive acquisitions; the controller reads snapshots
+// without taking a lock on the receive thread or waiting for the acquired block.
+class RawRingWaitTracker {
+  public:
+    void Begin(std::uint64_t now_ns);
+    void Finish(std::uint64_t now_ns);
+    RawRingWaitSnapshot Snapshot() const;
+
+  private:
+    std::atomic<std::uint64_t> sequence_{0};
+    std::atomic<std::uint64_t> calls_{0};
+    std::atomic<std::uint64_t> completed_{0};
+    std::atomic<std::uint64_t> total_ns_{0};
+    std::atomic<std::uint64_t> max_ns_{0};
+    std::atomic<std::uint64_t> active_start_ns_{0};
+};
 
 enum class RawBlockTailDisposition {
     kNoData,
