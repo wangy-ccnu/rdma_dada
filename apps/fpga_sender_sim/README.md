@@ -43,8 +43,8 @@ CI8 写一个 byte；CI16 按 little-endian 写两个 byte。该值按 two's-com
 可以根据 Station、group、T/F/P 在接收端独立计算期望结果。
 
 schema v2/v3 的 `payload_mode=REPEAT_TEMPLATE` 在启动时为每个配置的 Station 生成一次
-payload，后续 packet 只更新 32-byte VDIF header。这样 Station slice 仍可区分，同时
-避免 payload 生成成为测速瓶颈。`DETERMINISTIC` 继续逐 group 使用上述公式。
+payload。每个 packet 复用模板内容填充发送槽，并生成 32-byte VDIF header；两种
+发送后端使用同一生成路径。`DETERMINISTIC` 继续逐 group 使用上述公式。
 
 ## UDP batch 与统计
 
@@ -58,6 +58,29 @@ failure/overrun 计数、实际发送模板的
 `payload_prefix_hex` 和 `SEND`/`SENDMMSG` backend。接收端验收应使用该前缀核对首个
 Station 的 ATFP 数据，不能在控制器中写死某个 payload 值。
 测速必须使用足够长的窗口；2% 速率门禁由测试控制端执行。
+
+`PACED` 可用 `fpga_sender_sim CONFIG.json --progress-1hz` 开启进度 JSONL。发送期间按
+现有 pacing 检查点约每秒输出并刷新一行 `sender_progress`，并在发送路径进入和退出时
+各记录一次。`accepted_packets` 是本地 UDP socket 已接受的包数，不代表接收端已收到；
+`completed_station_groups` 只统计所有 Station 均已被接受的组。最后完整组的 epoch、
+秒、frame 和零基 ordinal 在没有完整组时均为 `null`。正常结束的汇总行保持不变。
+
+## RAW_PACKET 发包对照
+
+Linux 上用 `-DBUILD_RAW_PACKET_SENDER=ON` 额外构建
+`fpga_sender_sim_raw_packet`（仅需 libibverbs，不依赖 PSRDADA）。
+该程序用 `CONFIG.json --raw-packet DEVICE PORT SOURCE_MAC DESTINATION_MAC`
+发送与 socket 后端相同的 IPv4/UDP/VDIF 数据，支持 `--progress-1hz`；
+`--probe-only` 只创建并释放发送资源，不发包。要求发端测试程序具备
+`CAP_NET_RAW`，网卡支持 RAW_PACKET IPv4/UDP 校验和卸载。提交数
+`tx_posted_packets` 和完成数 `tx_completed_packets` 均不代表接收成功，
+实发和实收以 NIC 计数和接收记录为准。
+
+版本化实网对照使用 `scripts/task8c_rate_point.py` 的
+`--receiver-host qtpulsar4 --pipeline-stage receive --compute-consumer dbnull`，
+配合 `--same-host-sender-cpus CPU,CPU` 和 `--sender-backend SENDMMSG` 或
+`RAW_PACKET`。RAW_PACKET 也支持只填一个 CPU，由一个发端发送全部 Station。
+该路径只测到 raw ring；发端未达到限速门槛时，仍按实发包数核对接收和 raw 字节闭合。
 
 ## 故障注入
 

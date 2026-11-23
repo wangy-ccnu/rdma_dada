@@ -3,6 +3,7 @@
 #include "rdma_dada/simulation/vdif_sender_sim.h"
 
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,9 @@ struct VdifSenderStats {
     std::uint64_t batches;
     std::uint64_t short_batches;
     std::uint64_t overrun_batches;
+    std::uint64_t tx_posted_packets;
+    std::uint64_t tx_completed_packets;
+    std::uint64_t tx_cq_errors;
     std::vector<std::uint16_t> station_ids;
     std::vector<std::uint64_t> station_scheduled_packets;
     std::vector<std::uint64_t> station_sent_packets;
@@ -31,7 +35,8 @@ struct VdifSenderStats {
 
 bool RunUdpVdifSender(const VdifSenderSimConfig& config,
                       VdifSenderStats* stats,
-                      std::string* error);
+                      std::string* error,
+                      std::ostream* progress_output = nullptr);
 
 std::string FormatVdifSenderStatsJson(const VdifSenderSimConfig& config,
                                       const VdifSenderStats& stats);

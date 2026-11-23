@@ -24,6 +24,28 @@ from typing import Any, Iterable, Sequence
 import task8c_profiles
 import task8c_artifacts
 
+_DEFAULT_RECEIVER_HOST = "qths1"
+_QTP4_RECEIVER_HOST = "qtpulsar4"
+_RECEIVER_HOSTS = (_DEFAULT_RECEIVER_HOST, _QTP4_RECEIVER_HOST)
+_QTP4_ENDPOINT = {
+    "device": "mlx5_0",
+    "destination_ip": "174.0.1.103",
+    "destination_mac": "ec:0d:9a:1e:0b:9d",
+}
+_QTP4_NUMACTL = "/home/user/wy/tools/numactl-2.0.12/bin/numactl"
+_QTP1_RAW_TX_ARGS = ("--raw-packet", "mlx5_0", "1",
+                     "ec:0d:9a:1d:fb:46", _QTP4_ENDPOINT["destination_mac"])
+
+
+def _sender_binary_name(backend: str) -> str:
+    return ("fpga_sender_sim_raw_packet" if backend == "RAW_PACKET"
+            else "fpga_sender_sim")
+
+
+def _select_receiver_endpoint(observation: dict[str, Any], host: str) -> None:
+    if host == _QTP4_RECEIVER_HOST:
+        observation["receiver"].update(_QTP4_ENDPOINT)
+
 
 class StageError(RuntimeError):
     def __init__(
@@ -115,11 +137,15 @@ def required_process_roles(topology: PipelineTopology) -> tuple[str, ...]:
     return tuple(roles)
 
 
-def expected_sender_process_count(station_count: int) -> int:
+def expected_sender_process_count(
+    station_count: int, same_host_sender_cpus: Sequence[int] | None = None,
+) -> int:
     """Return the host-sharded sender process count for one Observation."""
     if station_count <= 0:
         raise ValueError("Station count must be positive")
-    return 1 if station_count == 1 else 2
+    return 1 if station_count == 1 or (
+        same_host_sender_cpus is not None and len(same_host_sender_cpus) == 1
+    ) else 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -150,8 +176,40 @@ class RateRequest:
     baseline_profile_sha256: str | None = None
     experiment_name: str | None = None
     pipeline_profiler: str = "none"
+    receiver_host: str = _DEFAULT_RECEIVER_HOST
+    same_host_sender_cpus: tuple[int, ...] | None = None
+    sender_backend: str = "SENDMMSG"
 
     def validate(self) -> None:
+        if self.sender_backend not in ("SENDMMSG", "RAW_PACKET"):
+            raise ValueError("unsupported sender backend")
+        if self.sender_backend == "RAW_PACKET" and (
+            self.receiver_host != _QTP4_RECEIVER_HOST
+            or self.pipeline_stage != "receive"
+            or self.same_host_sender_cpus is None
+            or self.aggregate_gbps * 4194 / 4128 > 100
+        ):
+            raise ValueError("RAW_PACKET requires pinned qtpulsar1 senders, "
+                             "qtpulsar4 receive-only, "
+                             "and at most 100 Gb/s on wire")
+        if self.same_host_sender_cpus is not None:
+            cpus = self.same_host_sender_cpus
+            if (self.receiver_host != _QTP4_RECEIVER_HOST
+                    or self.pipeline_stage != "receive" or self.compute_consumer != "dbnull"
+                    or (self.sender_source_port_101, self.sender_source_port_102)
+                    != (45871, 55871)):
+                raise ValueError("same-host senders require qtpulsar4 receive-only with dbnull "
+                                 "and fixed source ports 45871,55871")
+            allowed_counts = (1, 2) if self.sender_backend == "RAW_PACKET" else (2,)
+            if (len(cpus) not in allowed_counts
+                    or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
+                    or len(set(cpus)) != len(cpus)):
+                raise ValueError("same-host senders require two distinct CPUs, "
+                                 "or one CPU for RAW_PACKET")
+        if self.receiver_host not in _RECEIVER_HOSTS:
+            raise ValueError("unsupported receiver_host")
+        if self.receiver_host == _QTP4_RECEIVER_HOST and self.pipeline_stage != "receive":
+            raise ValueError("qtpulsar4 supports only receive tests")
         if (
             not math.isfinite(self.aggregate_gbps)
             or not math.isfinite(self.duration_seconds)
@@ -365,6 +423,16 @@ class RatePlan:
     sender_source_port_101: int | None = None
     sender_source_port_102: int | None = None
     profile_evidence: dict[str, Any] = dataclasses.field(default_factory=dict)
+    receiver_host: str = _DEFAULT_RECEIVER_HOST
+    same_host_sender_cpus: tuple[int, ...] | None = None
+    sender_backend: str = "SENDMMSG"
+
+    @property
+    def receiver_numactl(self) -> str:
+        return (
+            _QTP4_NUMACTL if self.receiver_host == _QTP4_RECEIVER_HOST
+            else "/usr/bin/numactl"
+        )
 
     @property
     def sender_group_count(self) -> int:
@@ -891,6 +959,7 @@ def compile_rate_plan(
 
     try:
         observation = json.loads(template_path.read_text())
+        _select_receiver_endpoint(observation, request.receiver_host)
         wire_reference = pathlib.Path(observation["wire"]["profile"])
         if not wire_reference.is_absolute():
             observation["wire"]["profile"] = runtime_path(
@@ -1003,6 +1072,7 @@ def compile_rate_plan(
     )
     plan = dataclasses.replace(
         plan, reorder_horizon_groups=reorder_horizon_groups,
+        receiver_host=request.receiver_host,
         worker_cpu_list=request.worker_cpu_list,
         gpu_worker_cpu=request.gpu_worker_cpu,
         sink_cpu_list=request.sink_cpu_list,
@@ -1021,6 +1091,8 @@ def compile_rate_plan(
         sender_source_port=request.sender_source_port,
         sender_source_port_101=request.sender_source_port_101,
         sender_source_port_102=request.sender_source_port_102,
+        same_host_sender_cpus=request.same_host_sender_cpus,
+        sender_backend=request.sender_backend,
     )
     profile_evidence: dict[str, Any]
     if request.baseline_profile_path is not None:
@@ -1040,7 +1112,7 @@ def compile_rate_plan(
                 and profile.pipeline_stage == "unpack"
             )
         )
-        if profile.target_host != "qths1" or not profile_stage_compatible:
+        if profile.target_host != request.receiver_host or not profile_stage_compatible:
             raise StageError(
                 "CONFIG_PREFLIGHT", ["validate-profile", str(profile.path)], 1,
                 "", "baseline profile host or pipeline stage does not match request",
@@ -1118,6 +1190,7 @@ class SenderSpec:
     bundle_name: str
     remote_name: str
     log_name: str
+    cpu: int | None = None
 
     @property
     def station_id(self) -> int:
@@ -1136,6 +1209,13 @@ def sender_specs_for_plan(plan: RatePlan, run_identity: str) -> list[SenderSpec]
                 plan.source.get("observation", {}).get("station_ids", [])]
     if not stations or len(set(stations)) != len(stations):
         raise ValueError("Task 8C requires distinct Observation Stations")
+    if plan.same_host_sender_cpus is not None and len(plan.same_host_sender_cpus) == 1:
+        return [SenderSpec(
+            tuple(stations), "qtpulsar1", "174.0.1.100", first_port,
+            "sender101.json", "101.json", "sender101.log", plan.same_host_sender_cpus[0],
+        )]
+    if plan.same_host_sender_cpus is not None and len(stations) < 2:
+        raise ValueError("same-host senders require two nonempty Station shards")
     if len(stations) == 1:
         station_id = stations[0]
         if station_id not in (101, 102):
@@ -1160,10 +1240,16 @@ def sender_specs_for_plan(plan: RatePlan, run_identity: str) -> list[SenderSpec]
         ("qtpulsar2", "174.0.1.101", second_port,
          "sender102.json", "102.json", "sender102.log"),
     )
-    return [
+    specs = [
         SenderSpec(partition, *endpoint)
         for partition, endpoint in zip(partitions, endpoints)
     ]
+    if plan.same_host_sender_cpus is not None:
+        specs = [
+            dataclasses.replace(spec, host="qtpulsar1", source_ip="174.0.1.100", cpu=cpu)
+            for spec, cpu in zip(specs, plan.same_host_sender_cpus)
+        ]
+    return specs
 
 
 def build_sender_endpoint_probe() -> str:
@@ -1270,14 +1356,80 @@ import subprocess
 import sys
 import time
 
-if len(sys.argv) < 3:
+def proc_start(pid, filecap_child=False):
+    try:
+        proc = pathlib.Path("/proc") / str(pid)
+        if filecap_child:
+            # Linux may present a nondumpable child with root-owned procfs
+            # entries. The real UID is still ours after exec with filecap.
+            uid = next(line.split()[1] for line in (proc / "status").read_text().splitlines()
+                       if line.startswith("Uid:"))
+            ours = int(uid) == os.getuid()
+        else:
+            ours = proc.stat().st_uid == os.getuid()
+        if ours:
+            return int((proc / "stat").read_text().rsplit(") ", 1)[1].split()[19])
+    except FileNotFoundError:
+        pass
+    return None
+
+
+if sys.argv[1:2] == ["--check-sender-cpus"]:
+    cpus = [int(value) for value in sys.argv[2:]]
+    if len(cpus) not in (1, 2) or len(set(cpus)) != len(cpus):
+        raise SystemExit("one or two distinct sender CPUs required")
+    nic = pathlib.Path("/sys/class/net/ens2np0/device/numa_node")
+    if nic.read_text().strip() != "1" or not os.access("/usr/bin/taskset", os.X_OK):
+        raise SystemExit("missing NUMA1 sender NIC or /usr/bin/taskset")
+    placement = []
+    allowed = os.sched_getaffinity(0)
+    for cpu in cpus:
+        root = pathlib.Path("/sys/devices/system/cpu") / ("cpu%d" % cpu)
+        if cpu not in allowed or not (root / "node1").exists():
+            raise SystemExit("sender CPU %d is not available on NUMA1" % cpu)
+        topo = root / "topology"
+        placement.append({
+            "cpu": cpu, "numa_node": 1,
+            "siblings": (topo / "thread_siblings_list").read_text().strip(),
+            "core_id": (topo / "core_id").read_text().strip(),
+            "socket_id": (topo / "physical_package_id").read_text().strip(),
+        })
+    if len(placement) == 2 and (placement[0]["siblings"] == placement[1]["siblings"]
+            or (placement[0]["socket_id"], placement[0]["core_id"])
+            == (placement[1]["socket_id"], placement[1]["core_id"])):
+        raise SystemExit("sender CPUs must be on different physical cores")
+    print(json.dumps(placement))
+    raise SystemExit(0)
+
+if sys.argv[1:2] == ["--inspect-sender"]:
+    record_path = pathlib.Path(sys.argv[2])
+    if not record_path.is_file():
+        raise SystemExit(3)
+    recorded = json.loads(record_path.read_text())
+    if recorded["uid"] != os.getuid():
+        raise SystemExit("sender record UID does not match this login")
+    for name, pid_field, tick_field in (
+        ("child_live", "pid", "start_ticks"),
+        ("supervisor_live", "supervisor_pid", "supervisor_start_ticks"),
+    ):
+        filecap_child = (name == "child_live"
+                         and recorded.get("exe_identity_source") == "owned-popen-filecap")
+        current = proc_start(recorded[pid_field], filecap_child)
+        recorded[name] = current is not None and current == recorded[tick_field]
+    print(json.dumps(recorded))
+    raise SystemExit(0)
+
+guarded_sender = sys.argv[1:2] == ["--guarded-sender"]
+args = sys.argv[2:] if guarded_sender else sys.argv[1:]
+if len(args) < 2:
     raise SystemExit("usage: supervise.py EXIT_PATH COMMAND [ARG ...]")
 
-exit_path = pathlib.Path(sys.argv[1])
+exit_path = pathlib.Path(args[0])
 role = exit_path.stem
 process_path = exit_path.with_name(role + ".process.json")
 child_pid_path = exit_path.with_name(role + ".child.pid")
-argv = sys.argv[2:]
+stop_path = exit_path.with_suffix(".stop")
+argv = args[1:]
 child = None
 pending_signal = None
 
@@ -1295,7 +1447,7 @@ def write(value):
 def forward(signum, _frame):
     global pending_signal
     pending_signal = signum
-    if child is not None:
+    if child is not None and not guarded_sender:
         try:
             os.kill(child.pid, signum)
         except ProcessLookupError:
@@ -1304,10 +1456,30 @@ def forward(signum, _frame):
 
 signal.signal(signal.SIGTERM, forward)
 signal.signal(signal.SIGINT, forward)
+if guarded_sender:
+    if role not in ("sender101", "sender102") or stop_path.exists():
+        raise SystemExit(143)
+    signal.signal(signal.SIGHUP, forward)
 started = now()
 started_monotonic_ns = time.monotonic_ns()
 child = subprocess.Popen(argv)
-child_pid_path.write_text(str(child.pid) + "\\n")
+
+
+def abort_owned_child():
+    # Popen owns the unreaped child, even after exec of a filecap binary.
+    try:
+        child.kill()
+    except ProcessLookupError:
+        pass
+    child.wait()
+
+
+try:
+    child_pid_path.write_text(str(child.pid) + "\\n")
+except BaseException:
+    if guarded_sender:
+        abort_owned_child()
+    raise
 allowed_env = {
     name: os.environ[name]
     for name in (
@@ -1335,19 +1507,70 @@ record = {
     "returncode": None,
     "state": "RUNNING",
 }
-write(record)
-if pending_signal is not None:
+if guarded_sender:
+    raw_sender = (pathlib.Path(argv[0]).name == "fpga_sender_sim_raw_packet"
+                  and argv[2:3] == ["--raw-packet"])
+    try:
+        proc_exe = pathlib.Path("/proc") / str(child.pid) / "exe"
+        try:
+            exe = str(proc_exe.resolve(strict=raw_sender))
+            identity_source = "proc-exe"
+        except PermissionError:
+            if not raw_sender:
+                raise
+            # Popen returned after exec and owns this unreaped child. Compare
+            # to the exact preflight-hashed argv, without changing dumpability.
+            exe = str(pathlib.Path(argv[0]).resolve(strict=True))
+            identity_source = "owned-popen-filecap"
+        tick = proc_start(child.pid, raw_sender)
+        if tick is None:
+            raise RuntimeError("cannot verify owned sender process start")
+        record.update({
+            "uid": os.getuid(),
+            "start_ticks": tick,
+            "supervisor_start_ticks": proc_start(os.getpid()),
+            "exe": exe,
+            "exe_identity_source": identity_source,
+            "numa_node": 1,
+        })
+        write(record)
+    except BaseException:
+        abort_owned_child()
+        raise
+else:
+    write(record)
+if pending_signal is not None and not guarded_sender:
     try:
         os.kill(child.pid, pending_signal)
     except ProcessLookupError:
         pass
-_, wait_status, usage = os.wait4(child.pid, 0)
+if guarded_sender:
+    # Only this supervisor can signal its own unreaped child. HF never
+    # signals an arbitrary remote PID; a stop marker is scoped to this role.
+    forwarded = None
+    while True:
+        waited, wait_status, usage = os.wait4(child.pid, os.WNOHANG)
+        if waited:
+            break
+        if pending_signal is None and stop_path.exists():
+            forward(signal.SIGTERM, None)
+        if pending_signal is not None and pending_signal != forwarded:
+            forwarded = pending_signal
+            try:
+                os.kill(child.pid, forwarded)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+else:
+    _, wait_status, usage = os.wait4(child.pid, 0)
 if os.WIFEXITED(wait_status):
     exit_code = os.WEXITSTATUS(wait_status)
 elif os.WIFSIGNALED(wait_status):
     exit_code = 128 + os.WTERMSIG(wait_status)
 else:
     exit_code = 1
+if guarded_sender:
+    child.returncode = exit_code
 exit_path.write_text(str(exit_code) + "\\n")
 user_cpu_ns = int(round(usage.ru_utime * 1_000_000_000))
 system_cpu_ns = int(round(usage.ru_stime * 1_000_000_000))
@@ -1391,6 +1614,7 @@ def build_qths_bundle(
         )
     receive_only = plan.pipeline_stage == "receive"
     full_gpu_pipeline = plan.uses_pipeline_worker
+    qtp4 = plan.receiver_host == _QTP4_RECEIVER_HOST
     consumer_key = (
         plan.raw_key if receive_only
         else plan.output_key if full_gpu_pipeline
@@ -1484,7 +1708,7 @@ if value.get("schema_version") != 1 or int(value.get("pid", 0)) <= 0:
 
     def numa_prefix(node: int | None) -> str:
         return (
-            f"/usr/bin/numactl --membind={node} "
+            f"{plan.receiver_numactl} --membind={node} "
             if node is not None else ""
         )
 
@@ -1501,7 +1725,8 @@ if value.get("schema_version") != 1 or int(value.get("pid", 0)) <= 0:
     if plan.sink_cpu_list is not None:
         sink_prefix += f"/usr/bin/taskset -c {plan.sink_cpu_list} "
     if plan.compute_consumer == "dbnull":
-        reader_start = f'''{sink_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/reader.exit" {sink_prefix}{dbnull_path} -k {consumer_key} -s -z -q >"$run_dir/reader.log" 2>&1 &
+        quiet = "" if receive_only else " -q"
+        reader_start = f'''{sink_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/reader.exit" {sink_prefix}{dbnull_path} -k {consumer_key} -s -z{quiet} >"$run_dir/reader.log" 2>&1 &
 echo $! >"$run_dir/reader.pid"'''
     else:
         reader_start = f'''{sink_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/reader.exit" {sink_prefix}{dbdisk_path} -k {consumer_key} -D "$run_dir/{consumer_name}" -s -W >"$run_dir/reader.log" 2>&1 &
@@ -1631,16 +1856,20 @@ for task_path in /proc/"$worker_child_pid"/task/*; do
   /usr/bin/taskset -pc "$task_id" >>"$run_dir/worker-affinity.txt"
 done
 '''
+    reader_intent = 'touch "$run_dir/reader.launching"' if qtp4 else ""
+    receiver_intent = 'touch "$run_dir/receiver.launching"' if qtp4 else ""
     start = f"""#!/usr/bin/env bash
 set -euo pipefail
 run_dir={remote_run_dir}
 project={qths_binary_dir}
 {readiness_diagnostics}
 /usr/bin/python3 "$run_dir/capture_nic_counters.py" {receiver_device} {ethtool_path} "$run_dir/nic-before.json"
+{reader_intent}
 {reader_start}
 {pipeline_worker_start}
 rm -f "$run_dir/pipeline.ready"
 {worker_start}
+{receiver_intent}
 {ingress_env}/usr/bin/python3 "$run_dir/supervise.py" "$run_dir/receiver.exit" {ingress_prefix}"$project/rdma2dada" --plan "$run_dir/resolved_observation.json" --poll-batch {plan.receiver_poll_batch} --recv-wr-num {plan.receiver_wr_num}{receiver_args} >"$run_dir/receiver.log" 2>&1 &
 echo $! >"$run_dir/receiver.pid"
 for _ in $(seq 1 300); do
@@ -1657,13 +1886,23 @@ for name in {' '.join(process_names)}; do
 done
 exit 1
 """
+    receiver_stop = 'kill -TERM "$(cat "$run_dir/receiver.pid")"'
+    if qtp4:
+        receiver_stop = '''if [[ ! -f "$run_dir/receiver.exit" ]]; then
+  pid=$(cat "$run_dir/receiver.pid")
+  if ! tr '\\000' '\\n' <"/proc/$pid/cmdline" | grep -Fxq -- "$run_dir/receiver.exit"; then
+    echo "receiver pid $pid is not this run's supervisor" >&2
+    exit 1
+  fi
+  kill -TERM "$pid"
+fi'''
     finish = f"""#!/usr/bin/env bash
 set -euo pipefail
 run_dir={remote_run_dir}
 attempts=${{TASK8C_WAIT_ATTEMPTS:-300}}
 wait_sleep=${{TASK8C_WAIT_SLEEP:-0.1}}
 /usr/bin/python3 "$run_dir/capture_nic_counters.py" {receiver_device} {ethtool_path} "$run_dir/nic-after.json"
-kill -TERM "$(cat "$run_dir/receiver.pid")"
+{receiver_stop}
 for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " if full_gpu_pipeline else ""}reader; do
   pid=$(cat "$run_dir/$name.pid")
   for _ in $(seq 1 "$attempts"); do
@@ -1676,32 +1915,7 @@ for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " 
   fi
 done
 """
-    cleanup = f"""#!/usr/bin/env bash
-set +e
-run_dir={remote_run_dir}
-status=0
-attempts=${{TASK8C_WAIT_ATTEMPTS:-100}}
-wait_sleep=${{TASK8C_WAIT_SLEEP:-0.1}}
-for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " if full_gpu_pipeline else ""}reader raw-ring {"compute-ring " if not receive_only else ""}{"output-ring" if full_gpu_pipeline else ""}; do
-  file="$run_dir/$name.pid"
-  if [[ -f "$file" ]]; then
-    pid=$(cat "$file")
-    kill -TERM "$pid" 2>/dev/null
-    for _ in $(seq 1 "$attempts"); do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep "$wait_sleep"
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -KILL "$pid" 2>/dev/null
-      sleep "$wait_sleep"
-    fi
-    if kill -0 "$pid" 2>/dev/null; then
-      echo "$name pid $pid still exists after cleanup" >&2
-      status=1
-    fi
-  fi
-done
-if [[ -f "$run_dir/raw-ring.created" ]]; then
+    ring_cleanup = f"""if [[ -f "$run_dir/raw-ring.created" ]]; then
   {dada_db_path} -d -k {plan.raw_key} || status=1
 fi
 if [[ -f "$run_dir/compute-ring.created" ]]; then
@@ -1710,14 +1924,97 @@ fi
 """ + (f'''if [[ -f "$run_dir/output-ring.created" ]]; then
   {dada_db_path} -d -k {plan.output_key} || status=1
 fi
-''' if full_gpu_pipeline else "") + f"""
-if [[ -f "$run_dir/capability.added" ]]; then
-  binary={qths_binary_dir}/rdma2dada
-  sudo -n setcap -r "$binary" || status=1
+''' if full_gpu_pipeline else "")
+    ring_stop = 'kill -TERM "$pid" 2>/dev/null'
+    pid_guard = ""
+    force_stop = '''kill -KILL "$pid" 2>/dev/null
+      sleep "$wait_sleep"'''
+    capability_cleanup = '''sudo -n setcap -r "$binary" || status=1
   if [[ -n "$(getcap "$binary")" ]]; then
     echo "capability still present on $binary" >&2
     status=1
+  fi'''
+    if qtp4:
+        # Persistent dada_db owns the ring. SIGINT lets that owner destroy
+        # its objects; do not reconnect by key on a partial creation.
+        ring_stop = '''case "$name" in
+      *-ring) kill -INT "$pid" 2>/dev/null ;;
+      *) kill -TERM "$pid" 2>/dev/null ;;
+    esac'''
+        ring_cleanup = '''/usr/bin/python3 -B "$run_dir/verify_ring_keys_absent.py" || status=1
+'''
+        pid_guard = '''if ! kill -0 "$pid" 2>/dev/null; then
+      if [[ ! -f "$run_dir/$name.exit" ]]; then
+        echo "missing exit evidence for $name" >&2
+        status=1
+      fi
+      continue
+    fi
+    if [[ -f "$run_dir/$name.exit" ]]; then
+      continue
+    fi
+    if ! tr '\\000' '\\n' <"/proc/$pid/cmdline" | grep -Fxq -- "$run_dir/$name.exit"; then
+      echo "$name pid $pid is not this run's supervisor" >&2
+      status=1
+      continue
+    fi'''
+        force_stop = ': # Retain diagnostics instead of orphaning the supervisor child'
+        capability_cleanup = '''if current=$(/usr/sbin/getcap "$binary"); then
+    if [[ "$current" == "$binary cap_net_raw=ep" ||
+          "$current" == "$binary = cap_net_raw+ep" ]]; then
+      sudo -n setcap -r "$binary" || status=1
+    elif [[ -n "$current" ]]; then
+      echo "unexpected capability on $binary: $current" >&2
+      status=1
+    fi
+  else
+    status=1
   fi
+  if ! current=$(/usr/sbin/getcap "$binary") || [[ -n "$current" ]]; then
+    echo "capability cleanup could not be verified for $binary" >&2
+    status=1
+  fi'''
+    guard_ring_stop = '''if [[ "$name" == *-ring && "$status" != 0 ]]; then
+    echo "Retaining $name: producer or consumer exit is not verified" >&2
+    continue
+  fi''' if qtp4 else ""
+    guard_missing_pid = '''if [[ -f "$run_dir/$name.launching" && ! -f "$file" &&
+        ! -f "$run_dir/$name.exit" ]]; then
+    echo "launch attempted but no PID or exit evidence for $name" >&2
+    status=1
+    continue
+  fi''' if qtp4 else ""
+    cleanup = f"""#!/usr/bin/env bash
+set +e
+run_dir={remote_run_dir}
+status=0
+attempts=${{TASK8C_WAIT_ATTEMPTS:-100}}
+wait_sleep=${{TASK8C_WAIT_SLEEP:-0.1}}
+for name in receiver {"worker " if not receive_only else ""}{"pipeline-worker " if full_gpu_pipeline else ""}reader raw-ring {"compute-ring " if not receive_only else ""}{"output-ring" if full_gpu_pipeline else ""}; do
+  {guard_ring_stop}
+  file="$run_dir/$name.pid"
+  {guard_missing_pid}
+  if [[ -f "$file" ]]; then
+    pid=$(cat "$file")
+    {pid_guard}
+    {ring_stop}
+    for _ in $(seq 1 "$attempts"); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep "$wait_sleep"
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      {force_stop}
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "$name pid $pid still exists after cleanup" >&2
+      status=1
+    fi
+  fi
+done
+{ring_cleanup}
+if [[ -f "$run_dir/capability.added" ]]; then
+  binary={qths_binary_dir}/rdma2dada
+  {capability_cleanup}
 fi
 exit "$status"
 """
@@ -1778,7 +2075,7 @@ summary = {{
     if not receive_only:
         if processing_numa is not None:
             worker_argv += [
-                "/usr/bin/numactl", f"--membind={processing_numa}"
+                plan.receiver_numactl, f"--membind={processing_numa}"
             ]
         worker_argv += [
             f"{qths_binary_dir}/vdif_unpack_worker",
@@ -1809,6 +2106,22 @@ summary = {{
     if not receive_only:
         bundle["validate_worker_ready.py"] = validate_worker_ready
         bundle["worker-argv.json"] = json.dumps(worker_argv, indent=2) + "\n"
+    if qtp4:
+        rings = [
+            dict(key=plan.raw_key, blocks=plan.raw_ring_blocks,
+                 block_bytes=plan.raw_block_bytes, header_bytes=4096),
+        ]
+        bundle["unpack_direct_ipc.py"] = pathlib.Path(__file__).with_name(
+            "unpack_direct_ipc.py"
+        ).read_bytes()
+        bundle["verify_ring_keys_absent.py"] = f"""from unpack_direct_ipc import LinuxPlatform, ring_footprint
+
+for ring in {rings!r}:
+    # Observed PSRDADA ABI on qtpulsar4: IPCBUF_READERS/IPC_BUF_XFERS = 8/8.
+    LinuxPlatform({{}}).ensure_absent(
+        ring_footprint(ring, {{'max_readers': 8, 'header_buffers': 8}})
+    )
+"""
     return bundle
 
 
@@ -2031,7 +2344,7 @@ class SubprocessTransport:
 
 
 class RemoteObservationCompiler:
-    """Run the config compiler on qths1 and return its artifacts to HF."""
+    """Run the compiler on the receiver and return its artifacts to HF."""
 
     def __init__(
         self,
@@ -2042,7 +2355,9 @@ class RemoteObservationCompiler:
         remote_project_root: pathlib.Path = pathlib.Path(
             "/home/user/wy/rdma_dada"
         ),
+        receiver_host: str = _DEFAULT_RECEIVER_HOST,
     ) -> None:
+        self.receiver_host = receiver_host
         self.transport = transport
         self.known_hosts = pathlib.Path(known_hosts).with_name(
             pathlib.Path(known_hosts).name + ".compiler"
@@ -2059,7 +2374,7 @@ class RemoteObservationCompiler:
         self._sequence = 0
 
     def map_runtime_path(self, path: pathlib.Path) -> str:
-        """Map repository-owned runtime inputs into the qths1 mirror."""
+        """Map repository-owned runtime inputs into the receiver mirror."""
         resolved = pathlib.Path(path).resolve()
         try:
             relative = resolved.relative_to(self.local_project_root)
@@ -2069,7 +2384,7 @@ class RemoteObservationCompiler:
 
     def _ssh(self, argv: Sequence[str], check: bool = True) -> subprocess.CompletedProcess[str]:
         return self.transport.run(
-            build_ssh_argv("qths1", argv, str(self.known_hosts)),
+            build_ssh_argv(self.receiver_host, argv, str(self.known_hosts)),
             "CONFIG_READY",
             check,
         )
@@ -2094,7 +2409,7 @@ class RemoteObservationCompiler:
         bootstrap = [
             "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", f"UserKnownHostsFile={self.known_hosts}",
-            "-o", "StrictHostKeyChecking=accept-new", "qths1", "--", "true",
+            "-o", "StrictHostKeyChecking=accept-new", self.receiver_host, "--", "true",
         ]
         self.transport.run(bootstrap, "CONFIG_READY", True)
         self._ssh(["mkdir", "-p", self.remote_root])
@@ -2110,7 +2425,7 @@ class RemoteObservationCompiler:
         self._prepare()
         self._sequence += 1
         remote_config = f"{self.remote_root}/config-{self._sequence}.json"
-        self._scp(str(config_path), f"qths1:{remote_config}")
+        self._scp(str(config_path), f"{self.receiver_host}:{remote_config}")
         budget_text = format(
             decimal.Decimal(str(budget_payload_gbps)), "f"
         ).rstrip("0").rstrip(".")
@@ -2132,7 +2447,7 @@ class RemoteObservationCompiler:
         if output_directory is not None:
             output_directory.parent.mkdir(parents=True, exist_ok=True)
             self._scp(
-                f"qths1:{remote_output}", str(output_directory.parent), recursive=True
+                f"{self.receiver_host}:{remote_output}", str(output_directory.parent), recursive=True
             )
 
     def close(self) -> None:
@@ -2166,7 +2481,11 @@ class SshBackend:
         nsys_path: pathlib.PurePosixPath = pathlib.PurePosixPath(
             "/usr/local/cuda-12.8/bin/nsys"
         ),
+        receiver_host: str = _DEFAULT_RECEIVER_HOST,
     ) -> None:
+        if receiver_host not in _RECEIVER_HOSTS:
+            raise ValueError("unsupported receiver_host")
+        self.receiver_host = receiver_host
         self.transport = transport or SubprocessTransport()
         self.project_root = pathlib.Path(project_root)
         self.qths_binary_dir = pathlib.Path(
@@ -2182,8 +2501,10 @@ class SshBackend:
         self.local_run_dir = pathlib.Path()
         self.preparation: dict[str, Any] = {}
         self._rings_acquired: list[str] = []
+        self._qtp4_prepare_attempted = False
         self._capability_added = False
         self._sender_processes: list[Any] = []
+        self._sender_backend = "SENDMMSG"
         self._sender_runtime: list[dict[str, Any]] = []
         self._sender_endpoints: list[tuple[str, str, int]] = []
         self._sender_specs: list[SenderSpec] = []
@@ -2199,13 +2520,25 @@ class SshBackend:
         if self.pipeline_profiler == "nsys":
             self._diagnostic_paths["nsys"] = str(self.nsys_path)
         self._sender_ethtool_paths: dict[str, str] = {}
+        self._sender_nic_phases: set[str] = set()
+        self._same_host_sender_cpus: tuple[int, ...] | None = None
+        self._owned_run_hosts: set[str] = set()
+        self._attempted_guarded_senders: list[SenderSpec] = []
+
+    def _sender_hosts(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(spec.host for spec in self._sender_specs))
+
+    @property
+    def _requires_run_dir_ownership(self) -> bool:
+        return (self.receiver_host == _QTP4_RECEIVER_HOST
+                or self._same_host_sender_cpus is not None)
 
     def observation_compiler(
         self, compiler: pathlib.Path, run_directory: pathlib.Path
     ) -> RemoteObservationCompiler:
         return RemoteObservationCompiler(
             self.transport, self.known_hosts, compiler, run_directory,
-            self.project_root,
+            self.project_root, self.receiver_host,
         )
 
     def _ssh(
@@ -2256,7 +2589,22 @@ class SshBackend:
         self.transport.run(argv, "PREPARE", True)
 
     def prepare(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
+        if plan.receiver_host != self.receiver_host:
+            raise ValueError("plan receiver host does not match SSH backend")
+        if self.receiver_host == _QTP4_RECEIVER_HOST:
+            receiver = plan.source["receiver"]
+            if plan.pipeline_stage != "receive" or any(
+                receiver.get(key) != value for key, value in _QTP4_ENDPOINT.items()
+            ):
+                raise ValueError("qtpulsar4 stage or endpoint does not match the plan")
+            if plan.sender_backend == "RAW_PACKET" and (
+                receiver.get("destination_port") != 1000 or plan.record_bytes != 4128
+            ):
+                raise ValueError("RAW_PACKET ablation requires the verified qtp4 "
+                                 "UDP port 1000 and 4128-byte VDIF records")
         self.local_run_dir = run_dir
+        self._same_host_sender_cpus = plan.same_host_sender_cpus
+        self._sender_backend = plan.sender_backend
         identity = re.sub(
             r"[^A-Za-z0-9_.-]+", "-", f"{run_dir.parent.name}-{run_dir.name}"
         ).strip("-.")
@@ -2275,7 +2623,7 @@ class SshBackend:
             sender_specs_for_plan(plan, sender_source_identity(plan, identity))
             if plan.topology.uses_network_senders else []
         )
-        for host in ("qths1", *(spec.host for spec in self._sender_specs)):
+        for host in (self.receiver_host, *self._sender_hosts()):
             self._bootstrap_host(host)
         start = (
             self._future_start_utc("PREPARE")
@@ -2385,16 +2733,26 @@ class SshBackend:
     ) -> dict[str, Any]:
         self.local_run_dir = run_dir
         self.remote_run_dir = str(preparation["remote_run_dir"])
+        self._same_host_sender_cpus = plan.same_host_sender_cpus
+        self._sender_backend = plan.sender_backend
         required_psrdada_tools = ["dada_db"]
         required_psrdada_tools.append(
             "dada_dbnull" if plan.compute_consumer == "dbnull" else "dada_dbdisk"
         )
+        if self.receiver_host == _QTP4_RECEIVER_HOST:
+            usable = self._ssh(
+                self.receiver_host, ["test", "-x", plan.receiver_numactl],
+                "CONFIG_READY", check=False,
+            )
+            if usable.returncode:
+                raise StageError("CONFIG_READY", usable.args, usable.returncode,
+                                 usable.stdout, usable.stderr, "ENV_BLOCKED")
         for tool in required_psrdada_tools:
             self._psrdada_paths[tool] = self._resolve_psrdada_tool(tool)
         if self.pipeline_profiler == "nsys":
             nsys_path = str(self.nsys_path)
             available = self._ssh(
-                "qths1", ["test", "-x", nsys_path], "CONFIG_READY",
+                self.receiver_host, ["test", "-x", nsys_path], "CONFIG_READY",
                 check=False,
             )
             if available.returncode != 0:
@@ -2406,18 +2764,20 @@ class SshBackend:
                 )
         if plan.topology.uses_receiver:
             self._diagnostic_paths["ethtool"] = self._resolve_executable(
-                "ethtool", ("/usr/sbin/ethtool", "/usr/bin/ethtool"), "qths1"
+                "ethtool", ("/usr/sbin/ethtool", "/usr/bin/ethtool"), self.receiver_host
             )
         self._sender_ethtool_paths = {
-            spec.host: self._resolve_executable(
+            host: self._resolve_executable(
                 "ethtool", ("/usr/sbin/ethtool", "/usr/bin/ethtool"),
-                spec.host,
+                host,
             )
-            for spec in self._sender_specs
+            for host in self._sender_hosts()
         }
         bundle_root = self._write_bundle(plan, str(preparation["start_utc"]))
-        for host in ("qths1", *(spec.host for spec in self._sender_specs)):
-            self._ssh(host, ["mkdir", "-p", self.remote_run_dir], "CONFIG_READY")
+        for host in (self.receiver_host, *self._sender_hosts()):
+            mkdir = ["mkdir"] if self._requires_run_dir_ownership else ["mkdir", "-p"]
+            self._ssh(host, [*mkdir, self.remote_run_dir], "CONFIG_READY")
+            self._owned_run_hosts.add(host)
         probe_hashes: dict[str, str] = {}
         probe_path = bundle_root / "probe_sender_endpoint.py"
         local_probe_sha = self.transport.run(
@@ -2448,33 +2808,65 @@ class SshBackend:
             local_capture_sha = self.transport.run(
                 ["sha256sum", str(capture_path)], "CONFIG_READY", True
             ).stdout.split()[0]
-            for spec in self._sender_specs:
+            for host in self._sender_hosts():
                 remote_capture = f"{self.remote_run_dir}/capture_nic_counters.py"
                 self.transport.run(
                     self._scp_argv(
-                        str(capture_path), f"{spec.host}:{remote_capture}"
+                        str(capture_path), f"{host}:{remote_capture}"
                     ),
                     "CONFIG_READY", True,
                 )
                 remote_capture_sha = self._ssh(
-                    spec.host, ["sha256sum", remote_capture], "CONFIG_READY"
+                    host, ["sha256sum", remote_capture], "CONFIG_READY"
                 ).stdout.split()[0]
                 if local_capture_sha != remote_capture_sha:
                     raise StageError(
                         "CONFIG_READY",
-                        ["sha256sum", spec.host, remote_capture],
+                        ["sha256sum", host, remote_capture],
                         1,
                         f"local={local_capture_sha} remote={remote_capture_sha}",
                         "sender NIC capture SHA mismatch",
                     )
-                probe_hashes[f"{spec.host}:capture_nic_counters.py"] = (
+                probe_hashes[f"{host}:capture_nic_counters.py"] = (
                     local_capture_sha
                 )
+        sender_placement = None
+        if plan.same_host_sender_cpus is not None:
+            host = self._sender_specs[0].host
+            local = bundle_root / "qths" / "supervise.py"
+            remote = f"{self.remote_run_dir}/supervise.py"
+            self.transport.run(
+                self._scp_argv(str(local), f"{host}:{remote}"), "CONFIG_READY", True
+            )
+            local_sha = self.transport.run(
+                ["sha256sum", str(local)], "CONFIG_READY", True
+            ).stdout.split()[0]
+            observed_sha = self._ssh(host, ["sha256sum", remote], "CONFIG_READY").stdout.split()[0]
+            if observed_sha != local_sha:
+                raise StageError("CONFIG_READY", ["sha256sum", host, remote], 1,
+                                 observed_sha, "sender supervisor SHA mismatch", "SYNC_FAIL")
+            probe_hashes[f"{host}:supervise.py"] = observed_sha
+            command = ["/usr/bin/python3", "-B", remote, "--check-sender-cpus",
+                       *map(str, plan.same_host_sender_cpus)]
+            completed = self._ssh(host, command, "CONFIG_READY", check=False)
+            if completed.returncode:
+                raise StageError("CONFIG_READY", completed.args, completed.returncode,
+                                 completed.stdout, completed.stderr, "ENV_BLOCKED")
+            try:
+                sender_placement = json.loads(completed.stdout)
+                if ([row["cpu"] for row in sender_placement] != list(plan.same_host_sender_cpus)
+                        or any(row["numa_node"] != 1 for row in sender_placement)
+                        or len({row["siblings"] for row in sender_placement})
+                        != len(sender_placement)):
+                    raise ValueError("sender CPU placement does not match the requested physical cores")
+            except (ValueError, TypeError, KeyError) as error:
+                raise StageError("CONFIG_READY", completed.args, 1, completed.stdout,
+                                 str(error), "HARNESS_FAIL") from error
         qths_files = sorted((bundle_root / "qths").iterdir())
         qths_hashes: dict[str, str] = {}
         for path in qths_files:
             self.transport.run(
-                self._scp_argv(str(path), f"qths1:{self.remote_run_dir}/{path.name}"),
+                self._scp_argv(str(path), f"{self.receiver_host}:{self.remote_run_dir}/{path.name}"),
                 "CONFIG_READY",
                 True,
             )
@@ -2482,47 +2874,51 @@ class SshBackend:
                 ["sha256sum", str(path)], "CONFIG_READY", True
             ).stdout.split()[0]
             remote_sha = self._ssh(
-                "qths1",
+                self.receiver_host,
                 ["sha256sum", f"{self.remote_run_dir}/{path.name}"],
                 "CONFIG_READY",
             ).stdout.split()[0]
             if local_sha != remote_sha:
                 raise StageError(
                     "CONFIG_READY",
-                    ["sha256sum", "qths1", path.name],
+                    ["sha256sum", self.receiver_host, path.name],
                     1,
                     f"local={local_sha} remote={remote_sha}",
                     "qths config SHA mismatch",
                 )
-            qths_hashes[f"qths1:{path.name}"] = local_sha
+            qths_hashes[f"{self.receiver_host}:{path.name}"] = local_sha
         hashes = dict(qths_hashes)
         hashes.update(probe_hashes)
         hashes.update(self._transfer_sender_configs(bundle_root))
+        sender_name = _sender_binary_name(plan.sender_backend)
         binaries = [
             *(
-                (("qths1", "rdma2dada", self.qths_binary_dir / "rdma2dada"),)
+                ((self.receiver_host, "rdma2dada", self.qths_binary_dir / "rdma2dada"),)
                 if plan.topology.uses_receiver else ()
             ),
             *(
-                (spec.host, "fpga_sender_sim",
-                 self.sender_binary_dir / "fpga_sender_sim")
-                for spec in self._sender_specs
+                (host, sender_name, self.sender_binary_dir / sender_name)
+                for host in self._sender_hosts()
             ),
         ]
+        if sender_placement is not None:
+            binaries.append((self._sender_specs[0].host, "taskset", pathlib.Path("/usr/bin/taskset")))
         if plan.uses_unpack_worker:
             binaries.insert(
                 1,
-                ("qths1", "vdif_unpack_worker", self.qths_binary_dir / "vdif_unpack_worker"),
+                (self.receiver_host, "vdif_unpack_worker", self.qths_binary_dir / "vdif_unpack_worker"),
             )
+        if self.receiver_host == _QTP4_RECEIVER_HOST:
+            binaries.append((self.receiver_host, "numactl", pathlib.Path(plan.receiver_numactl)))
         if plan.uses_pipeline_worker:
             binaries.insert(
                 2,
-                ("qths1", "pipeline_worker", self.qths_binary_dir / "pipeline_worker"),
+                (self.receiver_host, "pipeline_worker", self.qths_binary_dir / "pipeline_worker"),
             )
         if plan.pipeline_stage == "gpu":
             binaries.insert(
                 2,
-                ("qths1", "gpu_pressure_writer",
+                (self.receiver_host, "gpu_pressure_writer",
                  self.qths_binary_dir / "gpu_pressure_writer"),
             )
         binary_hashes = {}
@@ -2534,30 +2930,45 @@ class SshBackend:
             ).stdout.split()
             if not output:
                 raise StageError(
-                    "CONFIG_READY",
-                    ["sha256sum", host, path],
-                    1,
-                    "",
+                    "CONFIG_READY", ["sha256sum", host, path], 1, "",
                     "missing binary SHA256",
                 )
+            if name == "fpga_sender_sim_raw_packet":
+                cap = self._ssh(host, ["/usr/sbin/getcap", path], "CONFIG_READY",
+                                check=False)
+                allowed_caps = (f"{path} cap_net_raw=ep", f"{path} = cap_net_raw+ep",
+                                f"{path} = cap_net_raw=ep")
+                if cap.returncode or cap.stdout.strip() not in allowed_caps:
+                    raise StageError("CONFIG_READY", cap.args, cap.returncode or 1,
+                                     cap.stdout, "dedicated RAW_PACKET sender needs "
+                                     "exactly cap_net_raw=ep", "ENV_BLOCKED")
+                probe = self._ssh(
+                    host, [path, f"{self.remote_run_dir}/{self._sender_specs[0].remote_name}",
+                           *_QTP1_RAW_TX_ARGS, "--probe-only"],
+                    "CONFIG_READY", check=False,
+                )
+                if probe.returncode or probe.stdout.strip() != "RAW_PACKET_READY":
+                    raise StageError("CONFIG_READY", probe.args, probe.returncode or 1,
+                                     probe.stdout, probe.stderr or "RAW_PACKET probe not ready",
+                                     "ENV_BLOCKED")
             binary_hashes[f"{host}:{name}"] = output[0]
             binary_paths[f"{host}:{name}"] = path
         profiler_evidence: dict[str, Any] = {"tool": "none"}
         if self.pipeline_profiler == "nsys":
             nsys_path = str(self.nsys_path)
             output = self._ssh(
-                "qths1", ["sha256sum", nsys_path], "CONFIG_READY"
+                self.receiver_host, ["sha256sum", nsys_path], "CONFIG_READY"
             ).stdout.split()
             version = self._ssh(
-                "qths1", [nsys_path, "--version"], "CONFIG_READY"
+                self.receiver_host, [nsys_path, "--version"], "CONFIG_READY"
             ).stdout.strip()
             if not output:
                 raise StageError(
                     "CONFIG_READY", ["sha256sum", nsys_path], 1, "",
                     "missing Nsight Systems SHA256", "ENV_BLOCKED",
                 )
-            binary_hashes["qths1:nsys"] = output[0]
-            binary_paths["qths1:nsys"] = nsys_path
+            binary_hashes[f"{self.receiver_host}:nsys"] = output[0]
+            binary_paths[f"{self.receiver_host}:nsys"] = nsys_path
             profiler_evidence = {
                 "tool": "nsys",
                 "path": nsys_path,
@@ -2570,7 +2981,7 @@ class SshBackend:
         for tool in required_psrdada_tools:
             tool_path = self._psrdada_paths[tool]
             output = self._ssh(
-                "qths1", ["sha256sum", tool_path], "CONFIG_READY"
+                self.receiver_host, ["sha256sum", tool_path], "CONFIG_READY"
             ).stdout.split()
             if not output:
                 raise StageError(
@@ -2580,20 +2991,20 @@ class SshBackend:
                     "",
                     f"missing {tool} SHA256",
                 )
-            binary_hashes[f"qths1:{tool}"] = output[0]
-            binary_paths[f"qths1:{tool}"] = tool_path
+            binary_hashes[f"{self.receiver_host}:{tool}"] = output[0]
+            binary_paths[f"{self.receiver_host}:{tool}"] = tool_path
         if plan.topology.uses_receiver:
             ethtool_path = self._diagnostic_paths["ethtool"]
             output = self._ssh(
-                "qths1", ["sha256sum", ethtool_path], "CONFIG_READY"
+                self.receiver_host, ["sha256sum", ethtool_path], "CONFIG_READY"
             ).stdout.split()
             if not output:
                 raise StageError(
                     "CONFIG_READY", ["sha256sum", ethtool_path], 1, "",
                     "missing ethtool SHA256",
                 )
-            binary_hashes["qths1:ethtool"] = output[0]
-            binary_paths["qths1:ethtool"] = ethtool_path
+            binary_hashes[f"{self.receiver_host}:ethtool"] = output[0]
+            binary_paths[f"{self.receiver_host}:ethtool"] = ethtool_path
         for host, sender_ethtool_path in self._sender_ethtool_paths.items():
             output = self._ssh(
                 host, ["sha256sum", sender_ethtool_path], "CONFIG_READY"
@@ -2616,7 +3027,7 @@ class SshBackend:
             if plan.receiver_poll_cpu is not None:
                 preflight_argv += ["--poll-cpu", str(plan.receiver_poll_cpu)]
             receiver_preflight = self._ssh(
-                "qths1", preflight_argv, "CONFIG_READY"
+                self.receiver_host, preflight_argv, "CONFIG_READY"
             ).stdout
         return {
             "config_sha": hashes,
@@ -2630,12 +3041,23 @@ class SshBackend:
             "geometry_id": plan.geometry_id,
             "receiver_preflight": receiver_preflight,
             "sender_config_evidence": list(self._sender_config_evidence),
+            **({"same_host_sender_placement": sender_placement}
+               if sender_placement is not None else {}),
             "profiler": profiler_evidence,
         }
 
     def _resolve_psrdada_tool(self, tool: str) -> str:
+        if self.receiver_host == _QTP4_RECEIVER_HOST:
+            candidate = f"/home/user/psrdada/bin/{tool}"
+            executable = self._ssh(
+                self.receiver_host, ["test", "-x", candidate], "CONFIG_READY", check=False
+            )
+            if executable.returncode:
+                raise StageError("CONFIG_READY", executable.args, executable.returncode,
+                                 executable.stdout, executable.stderr, "ENV_BLOCKED")
+            return candidate
         discovered = self._ssh(
-            "qths1", ["which", tool], "CONFIG_READY", check=False
+            self.receiver_host, ["which", tool], "CONFIG_READY", check=False
         )
         if discovered.returncode == 0 and discovered.stdout.strip():
             return discovered.stdout.strip().splitlines()[0]
@@ -2646,7 +3068,7 @@ class SshBackend:
         )
         for candidate in candidates:
             executable = self._ssh(
-                "qths1", ["test", "-x", candidate], "CONFIG_READY", check=False
+                self.receiver_host, ["test", "-x", candidate], "CONFIG_READY", check=False
             )
             if executable.returncode == 0:
                 return candidate
@@ -2660,7 +3082,7 @@ class SshBackend:
         )
 
     def _resolve_executable(
-        self, tool: str, candidates: Sequence[str], host: str = "qths1"
+        self, tool: str, candidates: Sequence[str], host: str
     ) -> str:
         discovered = self._ssh(
             host, ["which", tool], "CONFIG_READY", check=False
@@ -2681,24 +3103,27 @@ class SshBackend:
     def _capture_sender_nic(self, phase: str) -> None:
         if phase not in ("before", "after"):
             raise ValueError("sender NIC capture phase must be before or after")
-        for spec in self._sender_specs:
+        if self._same_host_sender_cpus is not None and phase in self._sender_nic_phases:
+            return
+        for host in self._sender_hosts():
             self._ssh(
-                spec.host,
+                host,
                 [
                     "/usr/bin/python3",
                     f"{self.remote_run_dir}/capture_nic_counters.py",
                     "mlx5_0",
                     self._sender_ethtool_paths.get(
-                        spec.host, "/usr/sbin/ethtool"
+                        host, "/usr/sbin/ethtool"
                     ),
                     f"{self.remote_run_dir}/sender-nic-{phase}.json",
                 ],
                 "SENDERS_WAITING" if phase == "before" else "COLLECTING",
             )
+        self._sender_nic_phases.add(phase)
 
     def _future_start_utc(self, stage: str) -> str:
         epoch_text = self._ssh(
-            "qths1", ["date", "-u", "+%s"], stage
+            self.receiver_host, ["date", "-u", "+%s"], stage
         ).stdout.strip()
         try:
             epoch = int(epoch_text)
@@ -2748,9 +3173,19 @@ class SshBackend:
     def start_pipeline(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
         self._compute_consumer = plan.compute_consumer
         self._pipeline_stage = plan.pipeline_stage
+        if self.receiver_host == _QTP4_RECEIVER_HOST:
+            probe = self._ssh(
+                self.receiver_host,
+                ["/usr/bin/python3", "-B", f"{self.remote_run_dir}/verify_ring_keys_absent.py"],
+                "RINGS_READY", check=False,
+            )
+            if probe.returncode:
+                raise StageError("RINGS_READY", probe.args, probe.returncode,
+                                 probe.stdout, probe.stderr, "ENV_BLOCKED")
+            self._qtp4_prepare_attempted = True
         try:
             self._ssh(
-                "qths1",
+                self.receiver_host,
                 ["bash", f"{self.remote_run_dir}/prepare.sh"],
                 "RINGS_READY",
             )
@@ -2773,9 +3208,19 @@ class SshBackend:
         ]
         if plan.topology.requires_rdma_capability:
             binary = str(self.qths_binary_dir / "rdma2dada")
+            capability_marker = ["touch", f"{self.remote_run_dir}/capability.added"]
+            if self.receiver_host == _QTP4_RECEIVER_HOST:
+                capabilities = self._ssh(
+                    self.receiver_host, ["/usr/sbin/getcap", binary], "PIPELINE_READY"
+                )
+                if capabilities.stdout.strip():
+                    raise StageError("PIPELINE_READY", capabilities.args, 1,
+                                     capabilities.stdout, "pre-existing capability",
+                                     "ENV_BLOCKED")
+                self._ssh(self.receiver_host, capability_marker, "PIPELINE_READY")
             try:
                 self._ssh(
-                    "qths1",
+                    self.receiver_host,
                     ["sudo", "-n", "setcap", "cap_net_raw+ep", binary],
                     "PIPELINE_READY",
                 )
@@ -2789,14 +3234,11 @@ class SshBackend:
                     "ENV_BLOCKED",
                 ) from error
             self._capability_added = True
-            self._ssh(
-                "qths1",
-                ["touch", f"{self.remote_run_dir}/capability.added"],
-                "PIPELINE_READY",
-            )
+            if self.receiver_host != _QTP4_RECEIVER_HOST:
+                self._ssh(self.receiver_host, capability_marker, "PIPELINE_READY")
         try:
             self._ssh(
-                "qths1",
+                self.receiver_host,
                 ["bash", f"{self.remote_run_dir}/start.sh"],
                 "PIPELINE_READY",
             )
@@ -2815,11 +3257,11 @@ class SshBackend:
         }
         if plan.uses_unpack_worker:
             worker_ready_completed = self._ssh(
-                "qths1", ["cat", f"{self.remote_run_dir}/worker.ready"],
+                self.receiver_host, ["cat", f"{self.remote_run_dir}/worker.ready"],
                 "PIPELINE_READY",
             )
             affinity_completed = self._ssh(
-                "qths1", ["cat", f"{self.remote_run_dir}/worker-affinity.txt"],
+                self.receiver_host, ["cat", f"{self.remote_run_dir}/worker-affinity.txt"],
                 "PIPELINE_READY",
             )
             try:
@@ -2837,7 +3279,7 @@ class SshBackend:
 
     def _remaining_start_margin(self) -> float:
         now_text = self._ssh(
-            "qths1", ["date", "-u", "+%s"], "SENDERS_WAITING"
+            self.receiver_host, ["date", "-u", "+%s"], "SENDERS_WAITING"
         ).stdout.strip()
         start = dt.datetime.strptime(
             str(self.preparation["start_utc"]), "%Y-%m-%d-%H:%M:%S"
@@ -2857,6 +3299,94 @@ class SshBackend:
             )
             _atomic_json(manifest_path, manifest)
 
+    def _guarded_sender_argv(self, spec: SenderSpec) -> list[str]:
+        argv = [str(self.sender_binary_dir / _sender_binary_name(self._sender_backend)),
+                f"{self.remote_run_dir}/{spec.remote_name}"]
+        if self._sender_backend == "RAW_PACKET":
+            argv.extend(_QTP1_RAW_TX_ARGS)
+        return argv + ["--progress-1hz"]
+
+    def _guarded_sender_record(self, spec: SenderSpec, stage: str) -> dict[str, Any] | None:
+        role = pathlib.Path(spec.log_name).stem
+        argv = ["/usr/bin/python3", "-B", f"{self.remote_run_dir}/supervise.py",
+                "--inspect-sender", f"{self.remote_run_dir}/{role}.process.json"]
+        res = self._ssh(spec.host, argv, stage, check=False)
+        if res.returncode == 3:
+            return None
+        try:
+            value = json.loads(res.stdout) if res.returncode == 0 else {}
+            expected = self._guarded_sender_argv(spec)
+            if (value.get("host") != spec.host or value.get("role") != role
+                    or value.get("argv") != expected or value.get("exe") != expected[0]
+                    or (value.get("exe_identity_source") == "owned-popen-filecap"
+                        and self._sender_backend != "RAW_PACKET")
+                    or value.get("cpu_affinity") != [spec.cpu] or value.get("numa_node") != 1
+                    or not all(type(value.get(k)) is int and value[k] > 0 for k in
+                               ("pid", "supervisor_pid", "start_ticks", "supervisor_start_ticks"))
+                    or not all(type(value.get(k)) is bool for k in ("child_live", "supervisor_live"))
+                    or not {"uid", "started_utc", "ended_utc", "returncode", "state"} <= value.keys()):
+                raise ValueError("unverified remote sender identity, affinity or lifecycle")
+            return value
+        except (ValueError, TypeError, AttributeError) as error:
+            raise StageError(stage, res.args, res.returncode or 1, res.stdout,
+                             res.stderr or str(error), "HARNESS_FAIL") from error
+
+    def _save_guarded_sender_record(self, spec: SenderSpec, record: dict[str, Any]) -> None:
+        for runtime in self._sender_runtime:
+            if runtime["station_id"] != spec.station_id:
+                continue
+            if ("remote_start_ticks" in runtime
+                    and (runtime["pid"], runtime["remote_start_ticks"],
+                         runtime["supervisor_pid"], runtime["supervisor_start_ticks"])
+                    != (record["pid"], record["start_ticks"],
+                        record["supervisor_pid"], record["supervisor_start_ticks"])):
+                raise ValueError("remote sender process identity changed")
+            for key in ("pid", "supervisor_pid", "supervisor_start_ticks", "uid",
+                        "cpu_affinity", "numa_node", "started_utc", "ended_utc",
+                        "returncode", "state", "child_live", "supervisor_live"):
+                runtime[key] = record[key]
+            for key in ("user_cpu_ns", "system_cpu_ns", "cpu_time_ns", "elapsed_ns"):
+                if key in record:
+                    runtime[key] = record[key]
+            runtime["remote_argv"] = record["argv"]
+            if "exe_identity_source" in record:
+                runtime["exe_identity_source"] = record["exe_identity_source"]
+            runtime["remote_start_ticks"] = record["start_ticks"]
+            self._persist_sender_runtime()
+            break
+
+    def _request_guarded_sender_stop(self, spec: SenderSpec, stage: str) -> None:
+        role = pathlib.Path(spec.log_name).stem
+        self._ssh(spec.host, ["/usr/bin/touch", f"{self.remote_run_dir}/{role}.stop"], stage)
+
+    def _cleanup_guarded_senders(self) -> list[str]:
+        errors = []
+        pending = []
+        for spec in self._attempted_guarded_senders:
+            try:
+                self._request_guarded_sender_stop(spec, "CLEANUP")
+                pending.append(spec)
+            except (StageError, OSError) as error:
+                errors.append(str(error))
+        deadline = time.monotonic() + 5.0
+        while pending and time.monotonic() < deadline:
+            for spec in pending[:]:
+                try:
+                    record = self._guarded_sender_record(spec, "CLEANUP")
+                    if record is not None:
+                        self._save_guarded_sender_record(spec, record)
+                    if (record is not None and record.get("state") == "EXITED"
+                            and not record["child_live"] and not record["supervisor_live"]):
+                        pending.remove(spec)
+                except (StageError, ValueError, OSError) as error:
+                    errors.append(str(error))
+                    pending.remove(spec)
+            if pending:
+                time.sleep(0.05)
+        errors.extend(f"{spec.host}:{spec.log_name}: sender exit not independently verified"
+                      for spec in pending)
+        return errors
+
     def start_senders(self, plan: RatePlan, run_dir: pathlib.Path) -> list[Any]:
         if self._remaining_start_margin() < 90.0:
             self._refresh_sender_start(plan)
@@ -2870,16 +3400,26 @@ class SshBackend:
                     "ENV_BLOCKED",
                 )
         self._capture_sender_nic("before")
-        binary = str(self.sender_binary_dir / "fpga_sender_sim")
+        self._sender_backend = plan.sender_backend
+        binary = str(self.sender_binary_dir / _sender_binary_name(plan.sender_backend))
         started: list[Any] = []
         self._sender_runtime = []
         for spec in self._sender_specs:
             host = spec.host
             config = f"{self.remote_run_dir}/{spec.remote_name}"
             log = run_dir / spec.log_name
-            argv = build_ssh_argv(
-                host, [binary, config], str(self.known_hosts)
-            )
+            sender_argv = [binary, config]
+            if spec.cpu is not None:
+                if host not in self._owned_run_hosts:
+                    raise StageError("SENDERS_WAITING", ["start", host], 1, "",
+                                     "sender run directory is not owned", "HARNESS_FAIL")
+                role = pathlib.Path(spec.log_name).stem
+                sender_argv = ["/usr/bin/taskset", "-c", str(spec.cpu),
+                               "/usr/bin/python3", "-B", f"{self.remote_run_dir}/supervise.py",
+                               "--guarded-sender", f"{self.remote_run_dir}/{role}.exit",
+                               *self._guarded_sender_argv(spec)]
+                self._attempted_guarded_senders.append(spec)
+            argv = build_ssh_argv(host, sender_argv, str(self.known_hosts))
             try:
                 process = self.transport.start(argv, log)
             except Exception as error:
@@ -2904,15 +3444,27 @@ class SshBackend:
                 "numa_node": None,
                 "thread_mapping": [],
                 "config_sha256": plan.config_id,
-                "pid": getattr(process, "pid", None),
+                "pid": getattr(process, "pid", None) if spec.cpu is None else None,
                 "output_path": str(log),
                 "started_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "ended_utc": None,
                 "returncode": None,
                 "state": "RUNNING",
                 "output": "",
+                **({"ssh_pid": getattr(process, "pid", None)} if spec.cpu is not None else {}),
             })
             self._persist_sender_runtime()
+        for spec in self._attempted_guarded_senders:
+            deadline = time.monotonic() + 5.0
+            record = None
+            while record is None and time.monotonic() < deadline:
+                record = self._guarded_sender_record(spec, "SENDERS_WAITING")
+                if record is None:
+                    time.sleep(0.05)
+            if record is None:
+                raise StageError("SENDERS_WAITING", ["inspect-sender", spec.host, spec.log_name],
+                                 1, "", "missing scoped remote sender record", "HARNESS_FAIL")
+            self._save_guarded_sender_record(spec, record)
         return started
 
     def _persist_sender_runtime(self) -> None:
@@ -2931,7 +3483,11 @@ class SshBackend:
             for peer_index, peer in enumerate(processes):
                 try:
                     if peer.poll() is None:
-                        peer.terminate()
+                        if self._same_host_sender_cpus is not None:
+                            self._request_guarded_sender_stop(
+                                self._sender_specs[peer_index], "SENDERS_RUNNING")
+                        else:
+                            peer.terminate()
                         if peer_index < len(self._sender_runtime):
                             runtime = self._sender_runtime[peer_index]
                             runtime["state"] = reason
@@ -2973,6 +3529,16 @@ class SshBackend:
                     runtime["returncode"] = int(returncode)
                     runtime["output"] = output
                     self._persist_sender_runtime()
+                    if self._same_host_sender_cpus is not None and returncode == 0:
+                        spec = self._sender_specs[index]
+                        record = self._guarded_sender_record(spec, "SENDERS_RUNNING")
+                        if (record is None or record.get("returncode") != 0
+                                or record["child_live"] or record["supervisor_live"]):
+                            terminate_running("TERMINATED_BY_PEER_FAILURE")
+                            raise StageError("SENDERS_RUNNING", runtime["argv"], 1,
+                                             output, "missing clean remote sender exit",
+                                             "HARNESS_FAIL")
+                        self._save_guarded_sender_record(spec, record)
                 if returncode != 0:
                     terminate_running("TERMINATED_BY_PEER_FAILURE")
                     classification = (
@@ -3013,12 +3579,12 @@ class SshBackend:
 
     def collect(self, plan: RatePlan, run_dir: pathlib.Path) -> dict[str, Any]:
         self._ssh(
-            "qths1",
+            self.receiver_host,
             ["bash", f"{self.remote_run_dir}/finish.sh"],
             "COLLECTING",
         )
         self._ssh(
-            "qths1",
+            self.receiver_host,
             ["python3", f"{self.remote_run_dir}/summarize.py"],
             "COLLECTING",
         )
@@ -3055,7 +3621,7 @@ class SshBackend:
             for name in artifact_names:
                 self.transport.run(
                     self._scp_argv(
-                        f"qths1:{self.remote_run_dir}/{name}",
+                        f"{self.receiver_host}:{self.remote_run_dir}/{name}",
                         str(qths_copy / name),
                     ),
                     "COLLECTING", True,
@@ -3063,7 +3629,7 @@ class SshBackend:
             if self.pipeline_profiler == "nsys":
                 self.transport.run(
                     self._scp_argv(
-                        f"qths1:{self.remote_run_dir}/nsys",
+                        f"{self.receiver_host}:{self.remote_run_dir}/nsys",
                         str(qths_copy),
                         recursive=True,
                     ),
@@ -3120,7 +3686,7 @@ class SshBackend:
         for name in artifact_names:
             self.transport.run(
                 self._scp_argv(
-                    f"qths1:{self.remote_run_dir}/{name}", str(qths_copy / name)
+                    f"{self.receiver_host}:{self.remote_run_dir}/{name}", str(qths_copy / name)
                 ),
                 "COLLECTING",
                 True,
@@ -3128,7 +3694,9 @@ class SshBackend:
         receiver_log = (qths_copy / "receiver.log").read_text()
         summary = json.loads((qths_copy / summary_name).read_text())
         if plan.pipeline_stage == "receive":
-            statistics = parse_receive_statistics(receiver_log, summary)
+            statistics = parse_receive_statistics(
+                receiver_log, summary, (qths_copy / "reader.log").read_text()
+            )
         else:
             pipeline_worker_log = ""
             if plan.uses_pipeline_worker:
@@ -3153,31 +3721,46 @@ class SshBackend:
             json.loads((qths_copy / "nic-before.json").read_text()),
             json.loads((qths_copy / "nic-after.json").read_text()),
         )
-        sender_nic = {}
-        for spec in self._sender_specs:
-            sender_copy = run_dir / spec.host
+        statistics["sender_nic"] = self._collect_sender_nic(run_dir, "COLLECTING")
+        return statistics
+
+    def _collect_sender_nic(self, run_dir: pathlib.Path, stage: str) -> dict[str, Any]:
+        sender_nic: dict[str, Any] = {}
+        for host in self._sender_hosts():
+            sender_copy = run_dir / host
             sender_copy.mkdir(exist_ok=True)
             snapshots = {}
             for phase in ("before", "after"):
                 name = f"sender-nic-{phase}.json"
                 local_path = sender_copy / name
-                self.transport.run(
-                    self._scp_argv(
-                        f"{spec.host}:{self.remote_run_dir}/{name}",
-                        str(local_path),
-                    ),
-                    "COLLECTING", True,
-                )
+                if not local_path.is_file() or self._same_host_sender_cpus is None:
+                    self.transport.run(
+                        self._scp_argv(
+                            f"{host}:{self.remote_run_dir}/{name}",
+                            str(local_path),
+                        ),
+                        stage, True,
+                    )
                 snapshots[phase] = json.loads(local_path.read_text())
-            sender_nic[spec.host] = nic_counter_evidence(
+            sender_nic[host] = nic_counter_evidence(
                 snapshots["before"], snapshots["after"]
             )
-        statistics["sender_nic"] = sender_nic
-        return statistics
+        return sender_nic
 
     def cleanup(self, resources: RunResources, run_dir: pathlib.Path) -> dict[str, Any]:
         errors: list[str] = []
         diagnostic_errors: list[str] = []
+        guarded_sender_errors = self._cleanup_guarded_senders()
+        errors.extend(guarded_sender_errors)
+        if (self._same_host_sender_cpus is not None
+                and "before" in self._sender_nic_phases):
+            try:
+                if not guarded_sender_errors:
+                    self._capture_sender_nic("after")
+                if "after" in self._sender_nic_phases:
+                    self._collect_sender_nic(run_dir, "CLEANUP")
+            except (StageError, ValueError, OSError) as error:
+                diagnostic_errors.append(f"sender NIC snapshots: {error}")
 
         def nonzero_diagnostic(
             completed: subprocess.CompletedProcess[str],
@@ -3204,6 +3787,9 @@ class SshBackend:
             if not any(existing is process for existing in owned_processes):
                 owned_processes.append(process)
         for process in owned_processes:
+            if (self._same_host_sender_cpus is not None
+                    and any(process is sender for sender in self._sender_processes)):
+                continue
             try:
                 if process.poll() is None:
                     process.terminate()
@@ -3213,6 +3799,7 @@ class SshBackend:
         capability_added = resources.capability_added or self._capability_added
         has_runtime_resources = bool(
             owned_processes or owned_rings or capability_added
+            or self._qtp4_prepare_attempted
         )
         if self.remote_run_dir and has_runtime_resources:
             diagnostic_root = run_dir / "qths-cleanup"
@@ -3245,7 +3832,7 @@ class SshBackend:
                 try:
                     completed = self.transport.run(
                         self._scp_argv(
-                            f"qths1:{self.remote_run_dir}/{name}",
+                            f"{self.receiver_host}:{self.remote_run_dir}/{name}",
                             str(diagnostic_root / name),
                         ),
                         "CLEANUP",
@@ -3260,7 +3847,7 @@ class SshBackend:
                 try:
                     completed = self.transport.run(
                         self._scp_argv(
-                            f"qths1:{self.remote_run_dir}/nsys",
+                            f"{self.receiver_host}:{self.remote_run_dir}/nsys",
                             str(diagnostic_root),
                             recursive=True,
                         ),
@@ -3271,10 +3858,10 @@ class SshBackend:
                         diagnostic_errors.append(diagnostic)
                 except Exception as error:
                     diagnostic_errors.append(repr(error))
-        if self.remote_run_dir and (owned_rings or capability_added):
+        if self.remote_run_dir and (owned_rings or capability_added or self._qtp4_prepare_attempted):
             try:
                 completed = self._ssh(
-                    "qths1",
+                    self.receiver_host,
                     ["bash", f"{self.remote_run_dir}/cleanup.sh"],
                     "CLEANUP",
                     check=False,
@@ -3284,26 +3871,31 @@ class SshBackend:
                 errors.append(repr(error))
             diagnostic_root = run_dir / "qths-cleanup"
             diagnostic_root.mkdir(exist_ok=True)
-            for name in (
+            process_names = [
                 "raw-ring.process.json", "compute-ring.process.json",
                 "output-ring.process.json", "receiver.process.json",
                 "worker.process.json", "pipeline-worker.process.json",
                 "reader.process.json", "input-writer.process.json",
-            ):
-                completed = self.transport.run(
-                    self._scp_argv(
-                        f"qths1:{self.remote_run_dir}/{name}",
-                        str(diagnostic_root / name),
-                    ),
-                    "CLEANUP", check=False,
-                )
-                diagnostic = nonzero_diagnostic(completed)
-                if diagnostic is not None:
-                    diagnostic_errors.append(diagnostic)
-        if self.remote_run_dir:
+            ]
+            for name in process_names:
+                try:
+                    completed = self.transport.run(
+                        self._scp_argv(
+                            f"{self.receiver_host}:{self.remote_run_dir}/{name}",
+                            str(diagnostic_root / name),
+                        ),
+                        "CLEANUP", check=False,
+                    )
+                    diagnostic = nonzero_diagnostic(completed)
+                    if diagnostic is not None:
+                        diagnostic_errors.append(diagnostic)
+                except Exception as error:
+                    diagnostic_errors.append(repr(error))
+        if self.remote_run_dir and not (self._qtp4_prepare_attempted and errors) \
+                and (not self._requires_run_dir_ownership or self.receiver_host in self._owned_run_hosts):
             try:
                 completed = self._ssh(
-                    "qths1",
+                    self.receiver_host,
                     ["rm", "-rf", self.remote_run_dir],
                     "CLEANUP",
                     check=False,
@@ -3311,7 +3903,10 @@ class SshBackend:
                 record_nonzero(completed)
             except Exception as error:
                 errors.append(repr(error))
-        for host in dict.fromkeys(spec.host for spec in self._sender_specs):
+        for host in self._sender_hosts():
+            if (guarded_sender_errors or (self._requires_run_dir_ownership
+                                         and host not in self._owned_run_hosts)):
+                continue
             if self.remote_run_dir:
                 try:
                     completed = self._ssh(
@@ -3329,8 +3924,8 @@ class SshBackend:
         except Exception as error:
             errors.append(repr(error))
         return {
-            "rings_destroyed": owned_rings,
-            "capability_removed": capability_added,
+            "rings_destroyed": [] if self._qtp4_prepare_attempted and errors else owned_rings,
+            "capability_removed": capability_added and not (self._qtp4_prepare_attempted and errors),
             "errors": errors,
             "diagnostic_errors": diagnostic_errors,
             "CLEANUP_RESULT": "PASS" if not errors else "FAIL",
@@ -3352,7 +3947,7 @@ def _parse_sender_summary(output: str) -> dict[str, Any]:
                 value = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(value, dict):
+            if isinstance(value, dict) and value.get("record_type") != "sender_progress":
                 return value
     raise StageError(
         "SENDERS_RUNNING",
@@ -3366,7 +3961,7 @@ def _parse_sender_summary(output: str) -> dict[str, Any]:
 
 def _validate_sender(
     summary: dict[str, Any], target: float, expected_stations: Sequence[int],
-    expected_groups: int,
+    expected_groups: int, expected_backend: str = "SENDMMSG",
 ) -> None:
     scheduled = int(summary.get("scheduled_packets", -1))
     sent = int(summary.get("sent_packets", -2))
@@ -3399,10 +3994,14 @@ def _validate_sender(
     if (
         scheduled != sent
         or failed != 0
-        or backend != "SENDMMSG"
+        or backend != expected_backend
+        or (expected_backend == "RAW_PACKET" and (
+            summary.get("tx_posted_packets") != sent
+            or summary.get("tx_completed_packets") != sent
+            or summary.get("tx_cq_errors") != 0))
         or not station_identity_matches
         or re.fullmatch(r"[0-9a-f]{8}", payload_prefix) is None
-        or error > 0.02
+        or not math.isfinite(error) or error > 0.02
     ):
         raise StageError(
             "SENDERS_RUNNING",
@@ -3412,6 +4011,51 @@ def _validate_sender(
             f"sender acceptance failed; relative_rate_error={error:.6f}",
             "PRODUCT_FAIL",
         )
+
+
+def _evaluate_sender_outputs(
+    outputs: Sequence[str], plan: RatePlan, specs: Sequence[SenderSpec]
+) -> tuple[list[dict[str, Any]], list[StageError], int | None]:
+    """Keep reports from completed senders even if their workload is invalid."""
+    summaries: list[dict[str, Any]] = []
+    failures: list[StageError] = []
+    if len(outputs) != len(specs):
+        failures.append(StageError(
+            "SENDERS_RUNNING", ["validate", "sender-count"], 1,
+            str(len(outputs)), str(len(specs)), "PRODUCT_FAIL",
+        ))
+    for index, output in enumerate(outputs):
+        try:
+            summary = _parse_sender_summary(output)
+            summaries.append(summary)
+            if index < len(specs):
+                spec = specs[index]
+                _validate_sender(
+                    summary, _sender_target_gbps(plan, len(spec.station_ids)),
+                    spec.station_ids, plan.sender_group_count, plan.sender_backend,
+                )
+        except StageError as error:
+            failures.append(error)
+        except (TypeError, ValueError, OverflowError) as error:
+            failures.append(StageError(
+                "SENDERS_RUNNING", ["validate", "sender-summary", str(index)], 1,
+                output, f"invalid sender counters: {error}", "PRODUCT_FAIL",
+            ))
+
+    counts = [summary.get("sent_packets") for summary in summaries]
+    if len(outputs) == len(specs) == len(counts) and counts and all(
+        type(count) is int and count >= 0 for count in counts
+    ):
+        actual_sent = sum(counts)
+    else:
+        actual_sent = None
+        if not failures:
+            failures.append(StageError(
+                "SENDERS_RUNNING", ["validate", "sender-packet-counts"], 1,
+                json.dumps(counts), "actual sent packet count is unavailable",
+                "PRODUCT_FAIL",
+            ))
+    return summaries, failures, actual_sent
 
 
 def _validate_staged_stream_metrics(
@@ -3472,7 +4116,8 @@ def _validate_staged_stream_metrics(
 
 
 def _validate_statistics(
-    statistics: dict[str, Any], plan: RatePlan, expected_sample_prefix: str
+    statistics: dict[str, Any], plan: RatePlan, expected_sample_prefix: str,
+    *, actual_sent_packets: int | None = None,
 ) -> None:
     source_json = plan.resolved_plan.get("source_json", "")
     try:
@@ -3638,14 +4283,23 @@ def _validate_statistics(
                 json.dumps(mismatches, sort_keys=True), "PRODUCT_FAIL",
             )
         return
-    expected_receiver_records = plan.sender_group_count * plan.nant
+    strict_receive = plan.pipeline_stage == "receive" and (
+        actual_sent_packets is not None or plan.receiver_host == _QTP4_RECEIVER_HOST
+    )
+    expected_receiver_records = (
+        actual_sent_packets if strict_receive and actual_sent_packets is not None
+        else plan.sender_group_count * plan.nant
+    )
     expected_unpack_records = plan.group_count * plan.nant
     expected_data_bytes = plan.group_count * plan.payload_bytes * plan.nant
     required = {
         ("receiver", "wrong_length"): 0,
         ("receiver", "cq_errors"): 0,
     }
-    if not plan.unpack_start_delay_seconds:
+    allow_preparation_loss = bool(plan.unpack_start_delay_seconds) and not (
+        strict_receive
+    )
+    if not allow_preparation_loss:
         required.update({
             ("receiver", "accepted"): expected_receiver_records,
             ("receiver", "published"): expected_receiver_records,
@@ -3657,6 +4311,11 @@ def _validate_statistics(
             ("raw", "zero_copy"): True,
             ("raw", "single_transfer"): True,
         })
+        if strict_receive:
+            published = statistics.get("receiver", {}).get("published")
+            if type(published) is int and published >= 0:
+                required[("raw", "transferred_bytes")] = published * plan.record_bytes
+            required[("receiver", "eod")] = True
     else:
         required.update({
             ("unpack", "records"): expected_unpack_records,
@@ -3719,7 +4378,7 @@ def _validate_statistics(
                 ("compute", "sample_prefix_hex"): expected_sample_prefix,
             })
     mismatches = []
-    if plan.unpack_start_delay_seconds:
+    if allow_preparation_loss:
         receiver = statistics.get("receiver", {})
         accepted = int(receiver.get("accepted", -1))
         published = int(receiver.get("published", -2))
@@ -3920,14 +4579,28 @@ def _parse_dbnull_summary(summary: dict[str, Any], filename: str) -> dict[str, A
         ) from error
 
 
+def _dbnull_transfer_bytes(reader_log: str) -> int | None:
+    counts = re.findall(r"\b([0-9]+) bytes transferred in ", reader_log)
+    if len(counts) != 1 or any(
+        marker in reader_log for marker in ("Error during transfer", "could not unlock read")
+    ):
+        return None
+    return int(counts[0])
+
+
 def parse_receive_statistics(
     receiver_log: str,
     raw_summary: dict[str, Any],
+    reader_log: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    result = {
         "receiver": _parse_receiver_statistics(receiver_log),
         "raw": _parse_dbnull_summary(raw_summary, "raw-summary.json"),
     }
+    if reader_log is not None:
+        result["receiver"]["eod"] = "[Main] Writer shutdown complete" in receiver_log
+        result["raw"]["transferred_bytes"] = _dbnull_transfer_bytes(reader_log)
+    return result
 
 
 def _annotate_unpack_performance(
@@ -4337,13 +5010,13 @@ class RatePointController:
     def _manifest(self, plan: RatePlan) -> dict[str, Any]:
         controller_path = pathlib.Path(__file__).resolve()
         sender_hosts = (
-            [spec.host for spec in sender_specs_for_plan(plan, self.run_id)]
+            list(dict.fromkeys(spec.host for spec in sender_specs_for_plan(plan, self.run_id)))
             if plan.topology.uses_network_senders else []
         )
         return {
             "run_id": self.run_id,
             "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "hosts": ["HF", "qths1", *sender_hosts],
+            "hosts": ["HF", plan.receiver_host, *sender_hosts],
             "plan": plan.as_dict(),
             "controller": str(controller_path),
             "controller_sha256": hashlib.sha256(controller_path.read_bytes()).hexdigest(),
@@ -4430,52 +5103,66 @@ class RatePointController:
             self._state("PIPELINE_READY", **config,
                         readiness=manifest["pipeline_ready"])
             summaries: list[dict[str, Any]] = []
+            sender_failures: list[StageError] = []
+            actual_sent_packets = None
+            result["preparation"] = preparation
             if plan.topology.uses_network_senders:
                 processes = self.backend.start_senders(plan, self.run_dir)
                 resources.processes = list(processes)
                 self._state("SENDERS_WAITING")
                 sender_outputs = self.backend.wait_senders(plan, processes)
                 self._state("SENDERS_RUNNING")
-                summaries = [
-                    _parse_sender_summary(output) for output in sender_outputs
-                ]
                 expected_specs = sender_specs_for_plan(
                     plan, sender_source_identity(plan, self.run_id)
                 )
-                if len(summaries) != len(expected_specs):
-                    raise StageError(
-                        "SENDERS_RUNNING",
-                        ["validate", "sender-count"],
-                        1,
-                        str(len(summaries)),
-                        str(len(expected_specs)),
-                        "PRODUCT_FAIL",
-                    )
-                for summary, spec in zip(
-                    summaries, expected_specs
-                ):
-                    _validate_sender(
-                        summary,
-                        _sender_target_gbps(plan, len(spec.station_ids)),
-                        spec.station_ids,
-                        plan.sender_group_count,
-                    )
-            self._state("COLLECTING")
-            statistics = self.backend.collect(plan, self.run_dir)
-            # Preserve the observed boundary counters even when validation
-            # classifies the completed transfer as a performance failure.
-            result.update(
-                {
-                    "senders": summaries,
-                    "statistics": statistics,
-                    "preparation": preparation,
+                summaries, sender_failures, actual_sent_packets = _evaluate_sender_outputs(
+                    sender_outputs, plan, expected_specs
+                )
+                result["sender_validation"] = {
+                    "status": "FAIL" if sender_failures else "PASS",
+                    "planned_packets": plan.sender_group_count * plan.nant,
+                    "actual_sent_packets": actual_sent_packets,
+                    "failures": [error.as_dict() for error in sender_failures],
                 }
-            )
-            _validate_statistics(
-                statistics,
-                plan,
-                str(summaries[0]["payload_prefix_hex"]) if summaries else "",
-            )
+            result["senders"] = summaries
+
+            # Sender pacing qualifies the workload, not the receiver's
+            # ability to drain and account for the traffic that actually ran.
+            self._state("COLLECTING")
+            receive_only = plan.pipeline_stage == "receive"
+            validation: dict[str, Any] = {"status": "UNAVAILABLE"}
+            if receive_only:
+                validation["expected_packets"] = actual_sent_packets
+            if plan.topology.uses_network_senders:
+                key = "receiver_validation" if receive_only else "pipeline_validation"
+                result[key] = validation
+            try:
+                statistics = self.backend.collect(plan, self.run_dir)
+                result["statistics"] = statistics
+                if receive_only and actual_sent_packets is None:
+                    validation["reason"] = "actual sent packet count is unavailable"
+                else:
+                    _validate_statistics(
+                        statistics, plan,
+                        str(summaries[0].get("payload_prefix_hex", "")) if summaries else "",
+                        actual_sent_packets=actual_sent_packets,
+                    )
+                    validation["status"] = "PASS"
+            except StageError as error:
+                if "statistics" in result:
+                    validation["status"] = "FAIL"
+                validation["failure"] = error.as_dict()
+                if not sender_failures:
+                    raise
+            except Exception as error:
+                if not sender_failures:
+                    raise
+                validation["failure"] = StageError(
+                    "COLLECTING", ["collect", "pipeline-statistics"], 1,
+                    "", repr(error), "HARNESS_FAIL",
+                ).as_dict()
+            if sender_failures:
+                raise sender_failures[0]
             result["TEST_RESULT"] = "PASS"
             self._state("PASS", test_result="PASS")
         except StageError as error:
@@ -4651,6 +5338,7 @@ class RatePointController:
 _EVIDENCE_LINE = re.compile(
     r"(?:^\s*\{.*\}\s*$|Receive summary:|Direct receive summary:|"
     r"VDIF unpack statistics:|VDIF unpack station statistics:|"
+    r"bytes transferred in |Writer shutdown complete|"
     r"VDIF missing per second:|transfer (?:opened|completed)|\bEOD\b|"
     r"\b(?:ERROR|WARNING|WARN|FAIL|FATAL)\b|Could not |"
     r"Created DADA |Destroyed DADA )",
@@ -4744,6 +5432,10 @@ def _compact_processes(run_dir: pathlib.Path,
         "input-writer.process.json": "gpu_pressure_writer",
     }
     plan = manifest.get("plan", {})
+    receiver_host = (
+        plan.get("receiver_host", _DEFAULT_RECEIVER_HOST)
+        if isinstance(plan, dict) else _DEFAULT_RECEIVER_HOST
+    )
     consumer_ring = pipeline_topology(
         str(plan.get("pipeline_stage", "full"))
     ).consumer_ring if isinstance(plan, dict) else "output"
@@ -4755,7 +5447,7 @@ def _compact_processes(run_dir: pathlib.Path,
             value = _load_json_file(root / file_name, None)
             if isinstance(value, dict):
                 value = dict(value)
-                value["host"] = "qths1"
+                value["host"] = receiver_host
                 value["role"] = role
                 qths_records[role] = value
     binary_sha = manifest.get("config", {}).get("binary_sha", {})
@@ -4782,7 +5474,7 @@ def _compact_processes(run_dir: pathlib.Path,
             worker_affinity = affinity_path.read_text(errors="replace").strip()
     for role, value in qths_records.items():
         binary_name = binary_role.get(role)
-        key = f"qths1:{binary_name}" if binary_name else ""
+        key = f"{receiver_host}:{binary_name}" if binary_name else ""
         value["binary_sha256"] = binary_sha.get(key)
         value["binary_path"] = binary_path.get(key)
         value["config_sha256"] = (
@@ -4795,7 +5487,8 @@ def _compact_processes(run_dir: pathlib.Path,
     for value in processes:
         if value.get("role") == "sender":
             host = value.get("host")
-            key = f"{host}:fpga_sender_sim"
+            name = _sender_binary_name(plan.get("sender_backend", "SENDMMSG"))
+            key = f"{host}:{name}"
             value["binary_sha256"] = binary_sha.get(key)
             value["binary_path"] = binary_path.get(key)
             value.setdefault(
@@ -4956,7 +5649,8 @@ def compact_suite_run(suite_root: pathlib.Path, run_id: str,
             task8c_artifacts.validate_process_ledger(
                 compact["processes"], required_process_roles(topology),
                 {"sender": expected_sender_process_count(
-                    int(manifest_plan.get("nant", 1))
+                    int(manifest_plan.get("nant", 1)),
+                    manifest_plan.get("same_host_sender_cpus"),
                 )}
                 if topology.uses_network_senders else None,
             )
@@ -5226,6 +5920,7 @@ def _actual_result_payload_gbps(result: dict[str, Any]) -> float:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aggregate-gbps", type=float, required=True)
+    parser.add_argument("--receiver-host", choices=_RECEIVER_HOSTS, default=_DEFAULT_RECEIVER_HOST)
     parser.add_argument("--duration-seconds", type=float, default=10.0)
     parser.add_argument(
         "--missing-wait-ms",
@@ -5316,6 +6011,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="fixed UDP source port for Station 102 in multi-Station runs",
     )
     parser.add_argument(
+        "--same-host-sender-cpus", type=_parse_same_host_sender_cpus,
+        help="qtpulsar4 receive-only diagnostic: run both sender shards on qtpulsar1, "
+             "pinned to two distinct NUMA1 physical cores, as CPU,CPU; "
+             "RAW_PACKET also accepts one CPU for all Stations",
+    )
+    parser.add_argument(
+        "--sender-backend", choices=("SENDMMSG", "RAW_PACKET"), default="SENDMMSG",
+        help="RAW_PACKET opt-in for pinned qtpulsar1 to qtpulsar4 diagnostics",
+    )
+    parser.add_argument(
         "--unpack-missing-per-second",
         action="store_true",
         help="enable opt-in VDIF missing-packet counts by expected second",
@@ -5372,7 +6077,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--qths-binary-dir",
         type=pathlib.Path,
         help=(
-            "required with --execute: qths1 directory containing the exact "
+            "required with --execute: receiver directory containing the exact "
             "rdma2dada and, when used, vdif_unpack_worker build under test"
         ),
     )
@@ -5397,8 +6102,19 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_same_host_sender_cpus(value: str) -> tuple[int, ...]:
+    if not re.fullmatch(r"[0-9]+(?:,[0-9]+)?", value):
+        raise argparse.ArgumentTypeError("expected CPU or CPU,CPU")
+    return tuple(map(int, value.split(",")))
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if (args.execute and args.same_host_sender_cpus is not None
+            and (args.warmup_runs, args.measured_runs) != (0, 1)):
+        print("same-host sender diagnostic requires zero warm-up and one measured run",
+              file=sys.stderr)
+        return 2
     if args.performance_characterization and (
         not args.execute
         or args.pipeline_stage != "unpack"
@@ -5463,8 +6179,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         sender_source_port=args.sender_source_port,
         sender_source_port_101=args.sender_source_port_101,
         sender_source_port_102=args.sender_source_port_102,
+        same_host_sender_cpus=args.same_host_sender_cpus,
+        sender_backend=args.sender_backend,
         experiment_name=args.experiment_name,
         pipeline_profiler=args.pipeline_profiler,
+        receiver_host=args.receiver_host,
     )
     if args.baseline_profile is not None:
         try:
@@ -5479,7 +6198,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 and profile.pipeline_stage == "unpack"
             )
         )
-        if profile.target_host != "qths1" or not profile_stage_compatible:
+        if profile.target_host != request.receiver_host or not profile_stage_compatible:
             print(
                 "baseline profile host or pipeline stage does not match request",
                 file=sys.stderr,
@@ -5528,6 +6247,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         qths_binary_dir=args.qths_binary_dir,
         sender_binary_dir=args.sender_binary_dir,
         pipeline_profiler=args.pipeline_profiler,
+        receiver_host=request.receiver_host,
     )
     default_result_id = result_directory_name(request)
     if args.preflight_only:
@@ -5553,6 +6273,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 qths_binary_dir=args.qths_binary_dir,
                 sender_binary_dir=args.sender_binary_dir,
                 pipeline_profiler=args.pipeline_profiler,
+                receiver_host=request.receiver_host,
             ),
             args.result_root,
             args.warmup_runs,

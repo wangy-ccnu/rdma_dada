@@ -30,6 +30,8 @@ public:
     std::uint32_t capacity() const;
     std::uint32_t size() const;
     const VdifPacketView& packet(std::uint32_t index) const;
+    const std::uint8_t* storage_data() const { return storage_.data(); }
+    std::size_t storage_size() const { return storage_.size(); }
 
 private:
     VdifSenderSimConfig config_;
