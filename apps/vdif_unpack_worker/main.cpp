@@ -231,6 +231,7 @@ struct WorkerRuntime {
     unpack::AtfpPayloadStorage payload_storage =
         unpack::AtfpPayloadStorage::WindowCopy;
     unpack::PayloadCopyMode copy_mode = unpack::PayloadCopyMode::Memcpy;
+    bool parallel_missing_fill = false;
     PsrdadaDirectApi direct_api;
     direct_io::DirectComputeRingStore direct_store;
     const rdma_dada::ResolvedObservationPlan* resolved_plan = NULL;
@@ -283,7 +284,11 @@ std::string StorageStatisticsJson(const WorkerRuntime& runtime, bool exit_failed
     std::ostringstream out;
     out << "{\"payload_storage\":\""
         << direct_io::PayloadStorageName(runtime.payload_storage)
-        << "\",\"private_payload_bytes\":"
+        << '"';
+    if (IsDirect(runtime))
+        out << ",\"missing_fill_mode\":\""
+            << (runtime.parallel_missing_fill ? "parallel" : "serial") << '"';
+    out << ",\"private_payload_bytes\":"
         << runtime.engine.prepared_window_bytes()
         << ",\"payload_copy_bytes\":" << e.payload_copy_bytes
         << ",\"direct_reserved_blocks\":" << e.direct_reserved_blocks
@@ -342,7 +347,10 @@ std::string TimingDiagnosticsJson(const WorkerRuntime& runtime) {
                                  runtime.direct_store.statistics().publish);
             output << ",\"worker_copy_bytes\":" << engine.worker_copy_bytes
                    << ",\"prepare_missing_zero_bytes\":"
-                   << engine.prepare_missing_zero_bytes << ",\"workers\":[";
+                   << engine.prepare_missing_zero_bytes
+                   << ",\"prepare_missing_parallel_blocks\":"
+                   << engine.prepare_missing_parallel_blocks
+                   << ",\"workers\":[";
             for (std::size_t i = 0; i < engine.workers.size(); ++i) {
                 if (i) output << ',';
                 const auto& worker = engine.workers[i];
@@ -975,13 +983,15 @@ void PrintUsage(const char* program) {
     std::cerr << "Usage: " << program << " --plan resolved_observation.json"
               << " [--payload-storage window-copy|direct-compute-ring]"
               << " [--copy-mode memcpy|non-temporal]"
+              << " [--missing-fill-mode serial|parallel]"
               << " [--reorder-horizon-groups GROUPS]"
               << " [--ready-file PATH]"
               << " [--result-json PATH]"
               << " [--diagnostics missing-per-second] [--diagnostics timing]"
               << " [--pre-timeline-policy discard]"
               << " [--groups-per-second GROUPS]"
-              << " [--thread-cpus COORDINATOR,WORKER...,WRITER]\n";
+              << " [--thread-cpus COORDINATOR,WORKER...,WRITER]\n"
+              << "Missing fill defaults to serial; parallel requires direct-compute-ring payload storage.\n";
 }
 
 }  // namespace
@@ -993,6 +1003,8 @@ int main(int argc, char** argv) {
     bool payload_storage_selected = false;
     unpack::PayloadCopyMode copy_mode = unpack::PayloadCopyMode::Memcpy;
     bool copy_mode_selected = false;
+    bool parallel_missing_fill = false;
+    bool missing_fill_mode_selected = false;
     std::string ready_path;
     std::string result_path;
     std::uint64_t reorder_horizon_groups = 0U;
@@ -1016,6 +1028,11 @@ int main(int argc, char** argv) {
         } else if (option == "--copy-mode" && !copy_mode_selected &&
                    unpack::ParsePayloadCopyMode(value.c_str(), &copy_mode)) {
             copy_mode_selected = true;
+        } else if (option == "--missing-fill-mode" &&
+                   !missing_fill_mode_selected &&
+                   (value == "serial" || value == "parallel")) {
+            parallel_missing_fill = value == "parallel";
+            missing_fill_mode_selected = true;
         } else if (option == "--ready-file" && ready_path.empty() &&
                    !value.empty()) {
             ready_path = value;
@@ -1055,6 +1072,11 @@ int main(int argc, char** argv) {
     if (copy_mode == unpack::PayloadCopyMode::NonTemporal &&
         payload_storage != unpack::AtfpPayloadStorage::DirectComputeRing) {
         std::cerr << "vdif_unpack_worker: non-temporal requires direct-compute-ring payload storage\n";
+        return EXIT_FAILURE;
+    }
+    if (parallel_missing_fill &&
+        payload_storage != unpack::AtfpPayloadStorage::DirectComputeRing) {
+        std::cerr << "vdif_unpack_worker: parallel missing fill requires direct-compute-ring payload storage\n";
         return EXIT_FAILURE;
     }
     if (!runtime.engine.ConfigureCopyMode(copy_mode, &error)) {
@@ -1136,6 +1158,13 @@ int main(int argc, char** argv) {
                 !runtime.engine.ConfigureDirectStore(&runtime.direct_store,
                                                      &error))
                 SetFailure(&runtime, error);
+        }
+        if (!runtime.failed) {
+            if (!runtime.engine.ConfigureParallelMissingFill(
+                    parallel_missing_fill, &error))
+                SetFailure(&runtime, error);
+            else
+                runtime.parallel_missing_fill = parallel_missing_fill;
         }
         if (!runtime.failed && !runtime.engine.Prepare(
                 runtime.config, runtime.pipeline_config,

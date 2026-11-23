@@ -30,7 +30,7 @@ struct AtfpDirectBlockLease {
 };
 
 // Non-owning external storage boundary. The coordinator alone calls these
-// methods; workers only copy to its validated, disjoint destinations. Reserve
+// methods; workers only copy or zero-fill validated, disjoint destinations. Reserve
 // acquires FIFO blocks and can apply downstream backpressure. Publish commits
 // exactly valid_bytes in sequence. Failed Publish must retain the reservation.
 // Reserve is not assumed failure/exception atomic. Unknown acquisition remains
@@ -78,6 +78,7 @@ struct VdifAtfpStatistics {
     std::uint64_t worker_copy_bytes;
     std::uint64_t prepare_missing_zero_calls;
     std::uint64_t prepare_missing_zero_bytes;
+    std::uint64_t prepare_missing_parallel_blocks;
     // Indexed in the configured parser-worker order; cpu=-1 means unpinned.
     std::vector<VdifAtfpWorkerTiming> workers;
     std::uint64_t received_records;
@@ -146,6 +147,8 @@ public:
     // a failed/aborted direct engine must be replaced after owner cleanup.
     bool ConfigureDirectStore(AtfpDirectBlockStore* store, std::string* error);
     bool ConfigureCopyMode(PayloadCopyMode mode, std::string* error);
+    // Serial by default. Enable after selecting a direct store, before Prepare.
+    bool ConfigureParallelMissingFill(bool enabled, std::string* error);
     // Coordinator only, between Consume/Finish calls, after workers quiesce.
     // Idempotent; false retains unresolved ownership and permits a retry.
     bool AbortDirectTransfer(std::string* error);
