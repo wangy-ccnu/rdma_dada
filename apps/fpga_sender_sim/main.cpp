@@ -125,8 +125,10 @@ bool SendRecord(int socket_fd, const std::vector<std::uint8_t>& record,
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::cerr << "usage: fpga_sender_sim CONFIG.json\n";
+    const bool progress = argc == 3 &&
+        std::strcmp(argv[2], "--progress-1hz") == 0;
+    if (argc != 2 && !progress) {
+        std::cerr << "usage: fpga_sender_sim CONFIG.json [--progress-1hz]\n";
         return 2;
     }
     rdma_dada::simulation::VdifSenderSimConfig config = {};
@@ -138,13 +140,18 @@ int main(int argc, char** argv) {
 
     if (config.schema_version == 2U || config.schema_version == 3U) {
         rdma_dada::simulation::VdifSenderStats stats = {};
-        if (!rdma_dada::simulation::RunUdpVdifSender(config, &stats, &error)) {
+        if (!rdma_dada::simulation::RunUdpVdifSender(
+                config, &stats, &error, progress ? &std::cout : nullptr)) {
             std::cerr << "SEND_ERROR: " << error << '\n';
             return 1;
         }
         std::cout << rdma_dada::simulation::FormatVdifSenderStatsJson(
             config, stats);
         return 0;
+    }
+    if (progress) {
+        std::cerr << "CONFIG_ERROR: --progress-1hz requires a PACED v2/v3 config\n";
+        return 1;
     }
 
     SocketHandle socket_fd(socket(AF_INET, SOCK_DGRAM, 0));

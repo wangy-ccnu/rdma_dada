@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import json
+import select
 import socket
 import struct
 import subprocess
@@ -50,13 +51,15 @@ def run_v1(executable: Path, source_config: Path) -> None:
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            # Four packets fit in the socket buffer. Wait for process startup
+            # and exit before applying the receive timeout to queued packets.
+            stdout, stderr = process.communicate(timeout=10)
             datagrams = []
             try:
                 while len(datagrams) < 4:
                     datagrams.append(receiver.recv(65535))
             except socket.timeout:
                 pass
-            stdout, stderr = process.communicate(timeout=5)
 
     if process.returncode != 0:
         fail(f"v1 sender exited {process.returncode}: stdout={stdout!r} stderr={stderr!r}")
@@ -126,6 +129,8 @@ def run_v2(executable: Path, source_config: Path) -> None:
     if any(payload != payloads[0] for payload in payloads[1:]):
         fail("REPEAT_TEMPLATE payload changed between paced groups")
     lines = [line for line in stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        fail(f"default paced invocation must emit only its summary: {stdout!r}")
     try:
         summary = json.loads(lines[-1])
     except (IndexError, json.JSONDecodeError) as exc:
@@ -158,21 +163,25 @@ def run_v3(executable: Path, source_config: Path) -> None:
         config["destination"]["port"] = receiver.getsockname()[1]
         config["station"] = {"station_ids": [700, 701, 702]}
         config["time"]["group_count"] = 4
+        config["time"]["groups_per_second"] = 2
         config["time"]["start_utc"] = (
             datetime.now(timezone.utc)
             + timedelta(seconds=PACED_START_MARGIN_SECONDS)
         ).strftime("%Y-%m-%d-%H:%M:%S")
-        config["transmit"]["target_gbps"] = 0.01
+        config["transmit"]["target_gbps"] = 0.00015
+        config["transmit"]["batch_packets"] = 5
 
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / "multi-paced.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
             process = subprocess.Popen(
-                [str(executable), str(config_path)],
+                [str(executable), str(config_path), "--progress-1hz"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            readable, _, _ = select.select([process.stdout], [], [], 4.0)
+            early_line = process.stdout.readline() if readable else ""
             received = []
             try:
                 while len(received) < 12:
@@ -199,13 +208,69 @@ def run_v3(executable: Path, source_config: Path) -> None:
         fail(f"multi-Station rotating order mismatch: {stations}")
     frames = [struct.unpack_from("<I", packet, 4)[0] & 0xFFFFFF
               for packet, _ in received]
-    if frames != [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]:
+    if frames != [0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1]:
         fail(f"multi-Station time-group sequence mismatch: {frames}")
-    summary = json.loads([line for line in stdout.splitlines() if line.strip()][-1])
+    if not early_line:
+        fail("progress was not flushed before the scheduled send start")
+    *progress, summary = [json.loads(line) for line in
+                          (early_line + stdout).splitlines()]
+    if len(progress) < 4 or any(row.get("record_type") != "sender_progress"
+                                for row in progress):
+        fail(f"expected startup, periodic and terminal JSONL: {progress}")
+    if progress[0]["accepted_packets"] != 0:
+        fail(f"initial sender progress must not claim any sends: {progress[0]}")
+    if progress[-1]["accepted_packets"] != 12:
+        fail(f"terminal sender progress does not close to the wire: {progress[-1]}")
+    if not any(row["accepted_packets"] in (5, 10) for row in progress):
+        fail(f"no partial Station group was observed between batches: {progress}")
+    previous_count = 0
+    previous_monotonic = 0
+    for row in progress:
+        count = row["accepted_packets"]
+        if not previous_count <= count <= 12:
+            fail(f"socket-accepted prefix moved backwards or exceeded sends: {row}")
+        if not previous_monotonic < row["monotonic_ns"] or row["utc_ns"] <= 0:
+            fail(f"missing or unordered sender timestamps: {row}")
+        fields = (row["last_complete_vdif_epoch"],
+                  row["last_complete_vdif_seconds"],
+                  row["last_complete_vdif_frame"],
+                  row["last_complete_vdif_ordinal"])
+        groups = count // 3
+        if groups:
+            packet = received[groups * 3 - 1][0]
+            first, second = struct.unpack_from("<II", packet)
+            expected = ((second >> 24) & 0x3F, first & 0x3FFFFFFF,
+                        second & 0xFFFFFF, groups - 1)
+        else:
+            expected = (None, None, None, None)
+        if row["completed_station_groups"] != groups or fields != expected:
+            fail(f"progress advanced past the last complete wire group: {row}")
+        previous_count = count
+        previous_monotonic = row["monotonic_ns"]
     if summary.get("station_ids") != [700, 701, 702]:
         fail(f"multi-Station summary lost Station identities: {summary}")
     if [item["sent_packets"] for item in summary.get("station_counts", [])] != [4, 4, 4]:
         fail(f"multi-Station per-Station closure mismatch: {summary}")
+
+
+def run_progress_bind_failure(executable: Path, source_config: Path) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        config = json.loads(source_config.read_text(encoding="utf-8"))
+        config["source"]["port"] = occupied.getsockname()[1]
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "occupied.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            result = subprocess.run(
+                [str(executable), str(config_path), "--progress-1hz"],
+                capture_output=True, text=True, timeout=5,
+            )
+    if result.returncode != 1 or "bind source endpoint" not in result.stderr:
+        fail(f"progress invocation lost its original bind error: {result}")
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    if not records or any(row.get("record_type") != "sender_progress" or
+                          row.get("accepted_packets") != 0 for row in records):
+        fail(f"failed bind lost its early progress or reported sends: {records}")
 
 
 def main() -> int:
@@ -220,6 +285,7 @@ def main() -> int:
     run_v1(executable, Path(sys.argv[2]))
     run_v2(executable, Path(sys.argv[3]))
     run_v3(executable, Path(sys.argv[3]))
+    run_progress_bind_failure(executable, Path(sys.argv[3]))
     print("fpga_sender_sim_loopback_test passed")
     return 0
 

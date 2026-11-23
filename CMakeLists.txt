@@ -19,6 +19,9 @@ endif()
 option(BUILD_RDMA_PIPELINE
        "Build the Linux PSRDADA/RDMA receiver pipeline"
        ${RDMA_DADA_PIPELINE_DEFAULT})
+option(BUILD_RAW_PACKET_SENDER
+       "Build the optional Linux RAW_PACKET VDIF sender"
+       OFF)
 option(BUILD_SSD_BENCHMARK
        "Build the portable sequential-write benchmark"
        ON)
@@ -109,6 +112,7 @@ add_library(rdma_vdif_sender_sim STATIC
     src/simulation/vdif_sender_sim.cpp
     src/simulation/vdif_sender_rate.cpp
     src/simulation/vdif_sender_batch.cpp
+    src/simulation/raw_packet_vdif_frame.cpp
     src/simulation/udp_vdif_sender.cpp)
 target_include_directories(rdma_vdif_sender_sim
     PUBLIC
@@ -268,6 +272,19 @@ target_link_libraries(pipeline_worker_config_inspect PRIVATE rdma_pipeline_core)
 add_executable(fpga_sender_sim apps/fpga_sender_sim/main.cpp)
 target_link_libraries(fpga_sender_sim PRIVATE rdma_vdif_sender_sim)
 
+if(BUILD_RAW_PACKET_SENDER)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "BUILD_RAW_PACKET_SENDER requires Linux and libibverbs")
+    endif()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(RAW_SENDER_IBVERBS REQUIRED IMPORTED_TARGET libibverbs)
+    add_executable(fpga_sender_sim_raw_packet
+        apps/fpga_sender_sim/raw_packet_main.cpp
+        src/simulation/raw_packet_vdif_sender.cpp)
+    target_link_libraries(fpga_sender_sim_raw_packet PRIVATE
+        rdma_vdif_sender_sim PkgConfig::RAW_SENDER_IBVERBS)
+endif()
+
 if(BUILD_ALGORITHM_BENCHMARKS)
     add_executable(time_integrate_benchmark
         tools/time_integrate_benchmark.cpp)
@@ -284,6 +301,9 @@ endif()
 
 if(BUILD_TESTING)
     find_package(Python3 QUIET COMPONENTS Interpreter)
+    add_executable(raw_packet_vdif_frame_test tests/raw_packet_vdif_frame_test.cpp)
+    target_link_libraries(raw_packet_vdif_frame_test PRIVATE rdma_vdif_sender_sim)
+    add_test(NAME raw_packet_vdif_frame_test COMMAND raw_packet_vdif_frame_test)
     add_executable(unpack_payload_copy_test tests/unpack_payload_copy_test.cpp)
     target_link_libraries(unpack_payload_copy_test PRIVATE rdma_module_vdif_unpack)
     add_test(NAME unpack_payload_copy_test COMMAND unpack_payload_copy_test)

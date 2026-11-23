@@ -404,6 +404,35 @@ class GpuOnlyFakeBackend(FakeBackend):
         )
 
 
+class ReceiveClosureBackend(FakeBackend):
+    """Use real receive-log parsing; stand in for the remote process boundary."""
+
+    def __init__(self, *sender_counts, published, raw_bytes, rates=(0.48, 0.48)):
+        super().__init__()
+        self.sender_counts = sender_counts
+        self.published = published
+        self.raw_bytes = raw_bytes
+        self.rates = rates
+
+    def wait_senders(self, plan, processes):
+        outputs = []
+        for process, count, rate in zip(processes, self.sender_counts, self.rates):
+            summary = json.loads(process.output)
+            summary.update(scheduled_packets=plan.sender_group_count,
+                           sent_packets=count, actual_payload_gbps=rate)
+            outputs.append(json.dumps(summary))
+        return self._stage("SENDERS_RUNNING", outputs)
+
+    def collect(self, plan, run_dir):
+        return self._stage("COLLECTING", MODULE.parse_receive_statistics(
+            f"Receive summary: accepted={self.published}, wrong_length=0, "
+            f"published={self.published}, blocks=1, partial_blocks=1, cq_tail_records=0\n"
+            "[Main] Writer shutdown complete\n",
+            {"exit_code": 0, "zero_copy": True, "single_transfer": True},
+            f"{self.raw_bytes} bytes transferred in 1.0s\n",
+        ))
+
+
 class RecordingTransport:
     def __init__(self):
         self.calls = []
@@ -606,6 +635,384 @@ class NonzeroSenderTransport(ExpiringStartTransport):
 
 
 class Task8cRatePointTest(unittest.TestCase):
+    def test_qtpulsar4_receive_preflight_targets_only_selected_hosts(self):
+        source = json.loads(PRODUCTION_MULTI_STATION_CONFIG.read_text())
+        source["receiver"].update(
+            destination_ip="174.0.1.103", destination_mac="ec:0d:9a:1e:0b:9d"
+        )
+        base = make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive")
+        plan = dataclasses.replace(
+            base, receiver_host="qtpulsar4", numa_node=1,
+            resolved_plan=dict(base.resolved_plan, source_json=json.dumps(source)),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            packet_dir = root / "config" / "packet_formats"
+            packet_dir.mkdir(parents=True)
+            (packet_dir / "frontend.example-v1.json").write_text(
+                json.dumps({"schema_version": 1, "format_id": "project-vdif-v1"})
+            )
+            run = root / "suite" / "measured-01"
+            run.mkdir(parents=True)
+            transport = RecordingTransport()
+            backend = MODULE.SshBackend(
+                transport=transport, project_root=root,
+                known_hosts=root / "known-hosts", receiver_host="qtpulsar4",
+            )
+            compiler = backend.observation_compiler(pathlib.Path("/opt/compiler"), run)
+            compiler(PRODUCTION_MULTI_STATION_CONFIG, None, 30.2505)
+            compiler.close()
+            preparation = backend.prepare(plan, run)
+            evidence = backend.prepare_configs(plan, run, preparation)
+            scripts = run / "bundle" / "qths"
+            numa_path = "/home/user/wy/tools/numactl-2.0.12/bin/numactl"
+            for name in ("prepare.sh", "start.sh"):
+                self.assertIn(numa_path + " --membind=1", (scripts / name).read_text())
+                self.assertNotIn("/usr/bin/numactl", (scripts / name).read_text())
+            self.assertEqual(evidence["binary_path"]["qtpulsar4:numactl"], numa_path)
+            self.assertEqual(evidence["binary_path"]["qtpulsar4:dada_dbnull"],
+                             "/home/user/psrdada/bin/dada_dbnull")
+            self.assertEqual(
+                MODULE.RatePointController(backend, root)._manifest(plan)["hosts"],
+                ["HF", "qtpulsar4", "qtpulsar1", "qtpulsar2"],
+            )
+            backend.cleanup(MODULE.RunResources(), run)
+            self.assertNotIn("qths1", repr(transport.calls))
+            self.assertNotIn("qths2", repr(transport.calls))
+
+    def test_qtpulsar4_preexisting_run_directory_is_never_adopted_or_deleted(self):
+        for collision in ("qtpulsar4", "qtpulsar1"):
+            with self.subTest(host=collision), tempfile.TemporaryDirectory() as directory:
+                class CollisionTransport(RecordingTransport):
+                    def run(self, argv, stage, check=True):
+                        if "mkdir" in argv and collision in argv and "-p" not in argv:
+                            self.calls.append(("run", stage, list(argv)))
+                            raise MODULE.StageError(stage, argv, 1, "", "File exists")
+                        return super().run(argv, stage, check)
+
+                root = pathlib.Path(directory)
+                run = root / "suite" / "measured-01"
+                run.mkdir(parents=True)
+                transport = CollisionTransport()
+                backend = MODULE.SshBackend(
+                    transport=transport, project_root=SCRIPT.parents[1],
+                    known_hosts=root / "known-hosts", receiver_host="qtpulsar4",
+                )
+                base = make_plan(30.2505, 60, compute_consumer="dbnull",
+                                 pipeline_stage="receive")
+                source = base.source
+                source["receiver"].update(MODULE._QTP4_ENDPOINT)
+                plan = dataclasses.replace(
+                    base, receiver_host="qtpulsar4",
+                    resolved_plan=dict(base.resolved_plan, source_json=json.dumps(source)),
+                )
+                prep = backend.prepare(plan, run)
+                with self.assertRaises(MODULE.StageError) as collision_error:
+                    backend.prepare_configs(plan, run, prep)
+                self.assertEqual(collision_error.exception.stderr, "File exists")
+                backend.cleanup(MODULE.RunResources(), run)
+                self.assertFalse(any(collision in argv and "rm" in argv
+                                     for _, stage, argv in transport.calls if stage == "CLEANUP"))
+
+    def test_qtpulsar4_endpoint_changes_only_generated_observation(self):
+        observation = json.loads(PRODUCTION_MULTI_STATION_CONFIG.read_text())
+        original_receiver = dict(observation["receiver"])
+        MODULE._select_receiver_endpoint(observation, "qtpulsar4")
+        self.assertEqual(observation["receiver"], dict(
+            original_receiver, destination_ip="174.0.1.103",
+            destination_mac="ec:0d:9a:1e:0b:9d",
+        ))
+        self.assertEqual(
+            json.loads(PRODUCTION_MULTI_STATION_CONFIG.read_text())["receiver"],
+            original_receiver,
+        )
+        with self.assertRaisesRegex(ValueError, "receive"):
+            MODULE.RateRequest(30.2505, 60, receiver_host="qtpulsar4").validate()
+
+    def test_qtpulsar4_cleanup_retains_ring_if_launch_pid_is_missing(self):
+        plan = dataclasses.replace(
+            make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive"),
+            receiver_host="qtpulsar4",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            run = pathlib.Path(directory).resolve()
+            (run / "receiver.launching").touch()
+            (run / "raw-ring.pid").write_text("43\n")
+            (run / "verify_ring_keys_absent.py").write_text("pass\n")
+            cmdline = run / "cmdline"
+            cmdline.write_bytes(str(run / "raw-ring.exit").encode() + b"\x00")
+            signals = run / "signals"
+            shim = """kill() {
+  if [[ "$1" != -0 ]]; then
+    printf '%s\\n' "$*" >>"$SIGNALS"
+    touch "$RUN/raw-ring.exit"
+  fi
+}
+"""
+            bundle = MODULE.build_qths_bundle(plan, str(run))
+            cleanup = bundle["cleanup.sh"].replace('/proc/$pid/cmdline', str(cmdline))
+            result = subprocess.run(
+                ["/bin/bash"], input=shim + cleanup, text=True, capture_output=True,
+                env=dict(os.environ, SIGNALS=str(signals), RUN=str(run),
+                         TASK8C_WAIT_ATTEMPTS="1", TASK8C_WAIT_SLEEP="0"),
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(signals.exists())
+            self.assertIn("launch attempted but no PID or exit evidence for receiver",
+                          result.stderr)
+
+    def test_qtpulsar4_receive_only_probes_and_drains_only_raw_ring(self):
+        MODULE.RateRequest(
+            30.2505, 60, pipeline_stage="receive", compute_consumer="dbnull",
+            receiver_host="qtpulsar4", unpack_start_delay_seconds=1,
+        ).validate()
+        base = make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive")
+        source = json.loads(PRODUCTION_MULTI_STATION_CONFIG.read_text())
+        source["receiver"].update(
+            destination_ip="174.0.1.103", destination_mac="ec:0d:9a:1e:0b:9d"
+        )
+        plan = dataclasses.replace(
+            base, receiver_host="qtpulsar4", numa_node=1, sink_cpu_list="20",
+            resolved_plan=dict(base.resolved_plan, source_json=json.dumps(source)),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            backend = MODULE.SshBackend(
+                transport=RecordingTransport(), known_hosts=root / "known-hosts",
+                receiver_host="qtpulsar4",
+            )
+            backend.prepare(plan, root / "measured-01")
+            bundle = MODULE.build_qths_bundle(plan, backend.remote_run_dir)
+        self.assertIn("dada_dbnull -k 00d2 -s -z", bundle["start.sh"])
+        self.assertNotIn("dada_dbnull -k 00d2 -s -z -q", bundle["start.sh"])
+        self.assertNotIn("vdif_unpack_worker", bundle["start.sh"])
+        self.assertNotIn("compute-ring", bundle["prepare.sh"])
+        self.assertIn("'key': '00d2'", bundle["verify_ring_keys_absent.py"])
+        self.assertNotIn("'key': '00d4'", bundle["verify_ring_keys_absent.py"])
+
+    def test_qtpulsar4_receive_requires_full_count_including_preparation(self):
+        plan = dataclasses.replace(
+            make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive"),
+            receiver_host="qtpulsar4", group_count=10, preparation_groups=1,
+            unpack_start_delay_seconds=1,
+        )
+        statistics = {
+            "receiver": {
+                "accepted": 22, "published": 22, "wrong_length": 0, "cq_errors": 0,
+                "eod": True,
+            },
+            "raw": {
+                "consumer": "dada_dbnull", "exit_code": 0,
+                "single_transfer": True, "zero_copy": True,
+                "transferred_bytes": 90816,
+            },
+        }
+        MODULE._validate_statistics(statistics, plan, "")
+        statistics["raw"]["transferred_bytes"] = 90815
+        with self.assertRaises(MODULE.StageError) as raised:
+            MODULE._validate_statistics(statistics, plan, "")
+        self.assertEqual(raised.exception.classification, "PRODUCT_FAIL")
+        self.assertEqual(json.loads(raised.exception.stderr)[0]["field"],
+                         "raw.transferred_bytes")
+        statistics["receiver"].update(accepted=21, published=21)
+        statistics["raw"]["transferred_bytes"] = 86688
+        with self.assertRaises(MODULE.StageError) as raised:
+            MODULE._validate_statistics(statistics, plan, "")
+        self.assertEqual(raised.exception.classification, "PERFORMANCE_FAIL")
+        self.assertEqual(json.loads(raised.exception.stderr)[0]["expected"], 22)
+
+    def test_receive_raw_consumer_evidence_requires_one_clean_transfer_summary(self):
+        receiver = ("Receive summary: accepted=22, wrong_length=0, "
+                    "published=22, blocks=1, partial_blocks=1, cq_tail_records=0\n"
+                    "[Main] Writer shutdown complete\n")
+        raw = {"exit_code": 0, "zero_copy": True, "single_transfer": True}
+        done = (
+            "close: Transfer stopped early at 8256 bytes\n"
+            "[2026-11-18] 90816 bytes transferred in 1.000000s (1 MB/s)\n"
+        )
+        summary = MODULE.parse_receive_statistics(receiver, raw, done)
+        self.assertTrue(summary["receiver"]["eod"])
+        self.assertEqual(summary["raw"]["transferred_bytes"], 90816)
+        for reader_log in ("", done + done, "Error during transfer\n" + done):
+            with self.subTest(reader_log=reader_log):
+                summary = MODULE.parse_receive_statistics(receiver, raw, reader_log)
+                self.assertIsNone(summary["raw"]["transferred_bytes"])
+
+    def test_qtpulsar4_finish_never_signals_a_reused_receiver_pid(self):
+        plan = dataclasses.replace(
+            make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive"),
+            receiver_host="qtpulsar4",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            run = pathlib.Path(directory).resolve()
+            (run / "capture_nic_counters.py").write_text("pass\n")
+            (run / "receiver.pid").write_text("12345\n")
+            (run / "reader.pid").write_text("12346\n")
+            cmdline = run / "cmdline"
+            cmdline.write_bytes(b"unrelated-program\x00")
+            signal = run / "signalled"
+            environment = dict(os.environ, SIGNAL=str(signal), TASK8C_WAIT_ATTEMPTS="1")
+            script = MODULE.build_qths_bundle(plan, str(run))["finish.sh"].replace(
+                '/proc/$pid/cmdline', str(cmdline)
+            )
+            shim = '''kill() {
+    case "$1" in
+        -0) [[ ! -e "$SIGNAL" ]] ;;
+        -TERM) touch "$SIGNAL" ;;
+    esac
+}
+'''
+            completed = subprocess.run(
+                ["/bin/bash"], input=shim + script, text=True, env=environment,
+                capture_output=True, check=False,
+            )
+            self.assertEqual(completed.returncode, 1, completed.stderr)
+            self.assertFalse(signal.exists())
+            cmdline.write_bytes(
+                b"/usr/bin/python3\x00" + str(run / "supervise.py").encode()
+                + b"\x00" + str(run / "receiver.exit").encode() + b"\x00"
+            )
+            completed = subprocess.run(
+                ["/bin/bash"], input=shim + script, text=True, env=environment,
+                capture_output=True, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertTrue(signal.exists())
+
+    def test_progress_only_is_not_a_sender_summary(self):
+        progress = json.dumps({"record_type": "sender_progress", "accepted_packets": 235})
+        with self.assertRaises(MODULE.StageError) as missing:
+            MODULE._parse_sender_summary(progress)
+        self.assertEqual(missing.exception.stderr, "missing sender JSON")
+        self.assertEqual(MODULE._parse_sender_summary('{"sent_packets": 235}\n' + progress),
+                         {"sent_packets": 235})
+
+    def test_qtpulsar4_cleanup_leaves_ring_if_receiver_cannot_be_identified(self):
+        plan = dataclasses.replace(
+            make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive"),
+            receiver_host="qtpulsar4",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            run = pathlib.Path(directory).resolve()
+            (run / "receiver.pid").write_text("42\n")
+            (run / "raw-ring.pid").write_text("43\n")
+            (run / "verify_ring_keys_absent.py").write_text("pass\n")
+            for pid, argv in (
+                (42, b"unrelated\x00"),
+                (43, str(run / "raw-ring.exit").encode() + b"\x00"),
+            ):
+                (run / str(pid)).mkdir()
+                (run / str(pid) / "cmdline").write_bytes(argv)
+            signal = run / "signalled"
+            script = MODULE.build_qths_bundle(plan, str(run))["cleanup.sh"].replace(
+                '/proc/$pid/cmdline', str(run) + '/$pid/cmdline'
+            )
+            shim = '''kill() { if [[ "$1" != -0 ]]; then printf '%s\\n' "$*" >> "$SIGNAL"; fi; }
+'''
+            completion = subprocess.run(
+                ["/bin/bash"], input=shim + script, text=True, capture_output=True, check=False,
+                env=dict(os.environ, SIGNAL=str(signal), TASK8C_WAIT_ATTEMPTS="1"),
+            )
+            self.assertEqual(completion.returncode, 1)
+            self.assertFalse(signal.exists())
+
+    def test_qtpulsar4_partial_ring_start_checks_cleanup_without_key_destroy(self):
+        class PartialPrepareTransport(RecordingTransport):
+            def run(self, argv, stage, check=True):
+                if stage == "RINGS_READY" and argv[-1].endswith("/prepare.sh"):
+                    self.calls.append(("run", stage, list(argv)))
+                    raise MODULE.StageError(stage, argv, 1, "", "raw ring failed")
+                return super().run(argv, stage, check)
+
+        plan = dataclasses.replace(
+            make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive"),
+            receiver_host="qtpulsar4", numa_node=1,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            run = pathlib.Path(directory)
+            transport = PartialPrepareTransport()
+            backend = MODULE.SshBackend(transport=transport, receiver_host="qtpulsar4",
+                                        known_hosts=run / "hosts")
+            backend.remote_run_dir = "/tmp/qtp4-partial-prepare"
+            bundle = MODULE.build_qths_bundle(plan, backend.remote_run_dir)
+            self.assertNotIn("dada_db -d", bundle["cleanup.sh"])
+            self.assertIn("verify_ring_keys_absent.py", bundle["cleanup.sh"])
+            with self.assertRaises(MODULE.StageError):
+                backend.start_pipeline(plan, run)
+            backend.cleanup(MODULE.RunResources(), run)
+            stages = [(stage, argv[-1]) for _, stage, argv in transport.calls]
+            self.assertIn(("RINGS_READY", "/tmp/qtp4-partial-prepare/verify_ring_keys_absent.py"),
+                          stages)
+            self.assertIn(("CLEANUP", "/tmp/qtp4-partial-prepare/cleanup.sh"), stages)
+
+    def test_qtpulsar4_records_capability_cleanup_intent_before_setcap(self):
+        class CapFailureTransport(RecordingTransport):
+            def run(self, argv, stage, check=True):
+                if stage == "PIPELINE_READY" and "cap_net_raw+ep" in argv:
+                    self.calls.append(("run", stage, list(argv)))
+                    raise MODULE.StageError(stage, argv, 255, "", "SSH disconnected")
+                return super().run(argv, stage, check)
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = pathlib.Path(directory)
+            transport = CapFailureTransport()
+            backend = MODULE.SshBackend(
+                transport=transport, receiver_host="qtpulsar4",
+                qths_binary_dir=pathlib.Path("/home/user/wy/only-this-build"),
+                known_hosts=run / "hosts",
+            )
+            backend.remote_run_dir = "/tmp/qtp4-cap-failure"
+            plan = dataclasses.replace(
+                make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive"),
+                receiver_host="qtpulsar4",
+            )
+            with self.assertRaises(MODULE.StageError):
+                backend.start_pipeline(plan, run)
+            commands = [argv for _, stage, argv in transport.calls
+                        if stage == "PIPELINE_READY"]
+            self.assertEqual(len(commands), 3)
+            self.assertIn("/usr/sbin/getcap", commands[0])
+            self.assertIn("/tmp/qtp4-cap-failure/capability.added", commands[1])
+            self.assertIn("cap_net_raw+ep", commands[2])
+
+    def test_qtpulsar4_cleanup_accepts_focal_getcap_but_preserves_foreign_permissions(self):
+        plan = dataclasses.replace(
+            make_plan(30.2505, 60, compute_consumer="dbnull", pipeline_stage="receive"),
+            receiver_host="qtpulsar4",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            run = pathlib.Path(directory).resolve()
+            (run / "capability.added").touch()
+            (run / "verify_ring_keys_absent.py").write_text("pass\n")
+            binary = "/home/user/wy/only-this-build/rdma2dada"
+            cleanup = MODULE.build_qths_bundle(
+                plan, str(run), qths_binary_dir=str(pathlib.Path(binary).parent)
+            )["cleanup.sh"].replace("/usr/sbin/getcap", "fake_getcap")
+            # Simulate the OS calls only: exercise the same generated cleanup
+            # script and require it to leave a different permission untouched.
+            fixture = '''fake_getcap() { if [[ ! -e "$REMOVED" ]]; then printf '%s\\n' "$CAP"; fi; }
+sudo() { [[ "$*" == "-n setcap -r $EXPECTED_BINARY" ]] && touch "$REMOVED"; }
+'''
+            remembered = run / "removed"
+            for suffix, removable in (
+                (" = cap_net_raw+ep", True),
+                (" cap_net_raw=ep", True),
+                (" = cap_net_admin,cap_net_raw+ep", False),
+            ):
+                with self.subTest(suffix=suffix):
+                    if remembered.exists():
+                        remembered.unlink()
+                    completed = subprocess.run(
+                        ["/bin/bash"], input=fixture + cleanup, text=True,
+                        env=dict(os.environ, CAP=binary + suffix,
+                                 REMOVED=str(remembered), EXPECTED_BINARY=binary),
+                        capture_output=True, check=False,
+                    )
+                    self.assertEqual(completed.returncode, 0 if removable else 1,
+                                     completed.stderr)
+                    self.assertEqual(remembered.exists(), removable)
+
+
     def test_pipeline_topologies_define_process_and_ring_boundaries(self):
         expected = {
             "receive": {
@@ -1627,7 +2034,7 @@ class Task8cRatePointTest(unittest.TestCase):
         bundle = MODULE.build_qths_bundle(plan, "/tmp/task8c-receive-only")
 
         self.assertIn(
-            f"dada_dbnull -k {plan.raw_key} -s -z -q",
+            f'dada_dbnull -k {plan.raw_key} -s -z >"$run_dir/reader.log"',
             bundle["start.sh"],
         )
         self.assertIn(f"-k {plan.raw_key}", bundle["prepare.sh"])
@@ -2650,6 +3057,43 @@ class Task8cRatePointTest(unittest.TestCase):
             [(101, 45871), (102, 55871)],
         )
 
+    def test_qtp4_same_host_preserves_shards_configuration_and_default(self):
+        base = make_plan(40.0, 60.0, compute_consumer="dbnull", pipeline_stage="receive")
+        source = base.source
+        source["observation"]["station_ids"] = list(range(1000, 1469))
+        plan = dataclasses.replace(
+            base, resolved_plan=dict(base.resolved_plan, source_json=json.dumps(source)),
+            receiver_host="qtpulsar4", sender_source_port_101=45871,
+            sender_source_port_102=55871, packets_per_second=2583,
+            group_count=154980, preparation_groups=2583, unpack_start_delay_seconds=1,
+        )
+        legacy = MODULE.sender_specs_for_plan(plan, "same-host")
+        self.assertEqual([s.host for s in legacy], ["qtpulsar1", "qtpulsar2"])
+        opt_in = dataclasses.replace(plan, same_host_sender_cpus=(12, 13))
+        specs = MODULE.sender_specs_for_plan(opt_in, "same-host")
+        self.assertEqual(
+            [(s.host, s.source_ip, s.source_port, s.cpu) for s in specs],
+            [("qtpulsar1", "174.0.1.100", 45871, 12),
+             ("qtpulsar1", "174.0.1.100", 55871, 13)],
+        )
+        for old, new in zip(legacy, specs):
+            self.assertEqual((new.station_ids, new.remote_name, new.log_name),
+                             (old.station_ids, old.remote_name, old.log_name))
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            backend = MODULE.SshBackend(project_root=SCRIPT.parents[1],
+                                        receiver_host="qtpulsar4")
+            backend.local_run_dir = root
+            backend.remote_run_dir = "/tmp/task8c-same-host"
+            bundle = backend._write_bundle(opt_in, "2030-01-01-00:03:00")
+            first, second = [json.loads((bundle / s.bundle_name).read_text())
+                             for s in specs]
+        self.assertEqual(first["station"]["station_ids"], list(range(1000, 1235)))
+        self.assertEqual(second["station"]["station_ids"], list(range(1235, 1469)))
+        self.assertEqual(first["time"], second["time"])
+        self.assertEqual(first["time"]["group_count"], 157563)
+        self.assertEqual(first["time"]["groups_per_second"], 2583)
+
     def test_large_observation_uses_two_fixed_endpoint_multi_station_senders(self):
         base = make_plan(30.2505, 30.0, pipeline_stage="full")
         source = base.source
@@ -2836,6 +3280,93 @@ class Task8cRatePointTest(unittest.TestCase):
         summary["station_counts"][1]["sent_packets"] = 3
         with self.assertRaises(MODULE.StageError):
             MODULE._validate_sender(summary, 0.192, (1000, 1001, 1002), 4)
+
+    def test_raw_packet_sender_requires_selected_backend_and_cq_closure(self):
+        summary = {
+            "station_id": 101, "scheduled_packets": 4, "sent_packets": 4,
+            "failed_packets": 0, "backend": "RAW_PACKET",
+            "tx_posted_packets": 4, "tx_completed_packets": 4, "tx_cq_errors": 0,
+            "payload_prefix_hex": "01020304", "actual_payload_gbps": 0.192,
+        }
+        MODULE._validate_sender(summary, 0.192, (101,), 4, "RAW_PACKET")
+        with self.assertRaises(MODULE.StageError):
+            MODULE._validate_sender(summary, 0.192, (101,), 4)
+        for change in ({"tx_posted_packets": 3}, {"tx_completed_packets": 3},
+                       {"tx_cq_errors": 1}, {"backend": "SENDMMSG"}):
+            with self.subTest(change=change), self.assertRaises(MODULE.StageError):
+                MODULE._validate_sender({**summary, **change}, 0.192, (101,), 4,
+                                        "RAW_PACKET")
+
+    def test_raw_packet_sender_is_scoped_to_pinned_qtp4_receive_ablation(self):
+        request = MODULE.RateRequest(
+            aggregate_gbps=80.0, duration_seconds=60.0, batch_packets=16,
+            receiver_host="qtpulsar4", pipeline_stage="receive", compute_consumer="dbnull",
+            same_host_sender_cpus=(12, 15), sender_source_port_101=45871,
+            sender_source_port_102=55871, sender_backend="RAW_PACKET",
+        )
+        request.validate()
+        dataclasses.replace(request, sender_backend="SENDMMSG").validate()
+        for change in ({"receiver_host": "qths1"}, {"pipeline_stage": "unpack"},
+                       {"same_host_sender_cpus": None}, {"aggregate_gbps": 99.0}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                dataclasses.replace(request, **change).validate()
+
+    def test_raw_packet_launch_keeps_station_bundle_and_progress_contract(self):
+        backend = MODULE.SshBackend(project_root=SCRIPT.parents[1],
+                                    sender_binary_dir=pathlib.Path("/opt/sender"),
+                                    receiver_host="qtpulsar4")
+        backend.remote_run_dir = "/tmp/run"
+        spec = MODULE.SenderSpec(
+            (1000, 1001), "qtpulsar1", "174.0.1.100", 45871,
+            "sender101.json", "101.json", "sender101.log", 12)
+        self.assertEqual(backend._guarded_sender_argv(spec),
+                         ["/opt/sender/fpga_sender_sim", "/tmp/run/101.json",
+                          "--progress-1hz"])
+        backend._sender_backend = "RAW_PACKET"
+        self.assertEqual(backend._guarded_sender_argv(spec),
+                         ["/opt/sender/fpga_sender_sim_raw_packet", "/tmp/run/101.json",
+                          "--raw-packet", "mlx5_0", "1", "ec:0d:9a:1d:fb:46",
+                          "ec:0d:9a:1e:0b:9d", "--progress-1hz"])
+
+    def test_single_core_raw_packet_paces_the_entire_observation_on_one_sender(self):
+        cpus = MODULE._parse_same_host_sender_cpus("12")
+        request = MODULE.RateRequest(
+            aggregate_gbps=80.0, duration_seconds=60.0, batch_packets=16,
+            receiver_host="qtpulsar4", pipeline_stage="receive", compute_consumer="dbnull",
+            same_host_sender_cpus=cpus, sender_source_port_101=45871,
+            sender_source_port_102=55871, sender_backend="RAW_PACKET",
+        )
+        request.validate()
+        for changes in ({"sender_backend": "SENDMMSG"}, {"pipeline_stage": "unpack"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                dataclasses.replace(request, **changes).validate()
+        base = make_plan(80.0, 60.0, compute_consumer="dbnull", pipeline_stage="receive")
+        source = base.source
+        stations = list(range(1000, 1469))
+        source["observation"]["station_ids"] = stations
+        plan = dataclasses.replace(
+            base, resolved_plan=dict(base.resolved_plan, source_json=json.dumps(source)),
+            receiver_host="qtpulsar4", same_host_sender_cpus=cpus, sender_backend="RAW_PACKET",
+            sender_source_port_101=45871, sender_source_port_102=55871,
+            packets_per_second=5165, group_count=309900, preparation_groups=5165,
+            unpack_start_delay_seconds=1,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            backend = MODULE.SshBackend(project_root=SCRIPT.parents[1], receiver_host="qtpulsar4")
+            backend.local_run_dir = pathlib.Path(directory)
+            backend.remote_run_dir = "/tmp/task8c-single-raw"
+            bundle = backend._write_bundle(plan, "2030-01-01-00:03:00")
+            (sender,) = backend._sender_specs
+            config = json.loads((bundle / sender.bundle_name).read_text())
+            self.assertFalse((bundle / "sender102.json").exists())
+        self.assertEqual((sender.host, sender.source_port, sender.cpu),
+                         ("qtpulsar1", 45871, 12))
+        self.assertEqual(config["schema_version"], 3)
+        self.assertEqual(config["station"]["station_ids"], stations)
+        self.assertEqual(config["time"]["group_count"], 315065)
+        self.assertEqual(config["time"]["groups_per_second"], 5165)
+        self.assertEqual(config["transmit"]["target_gbps"], 79.99684224)
+
 
     def test_qths_bundle_uses_exact_pid_files_and_no_wildcard_kill(self):
         plan = make_plan(1.0, 10.0)
@@ -3319,6 +3850,87 @@ class Task8cRatePointTest(unittest.TestCase):
         self.assertEqual(len(evidence["sender_endpoints"]), 2)
         self.assertEqual(len(evidence["source_ports"]), 2)
 
+    def test_qtp4_same_host_preflights_two_ports_and_captures_one_nic(self):
+        class Transport(RecordingTransport):
+            def run(self, argv, stage, check=True):
+                if "--check-sender-cpus" in argv:
+                    self.calls.append(("run", stage, list(argv)))
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([
+                        {"cpu": 12, "numa_node": 1, "siblings": "12,36"},
+                        {"cpu": 13, "numa_node": 1, "siblings": "13,37"},
+                    ]), "")
+                return super().run(argv, stage, check)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            transport = Transport()
+            backend = MODULE.SshBackend(transport=transport, project_root=SCRIPT.parents[1],
+                                        known_hosts=root / "hosts", receiver_host="qtpulsar4")
+            plan = dataclasses.replace(
+                make_plan(40.0, 60.0, compute_consumer="dbnull", pipeline_stage="receive"),
+                receiver_host="qtpulsar4", same_host_sender_cpus=(12, 13),
+                sender_source_port_101=45871, sender_source_port_102=55871,
+            )
+            source = plan.source
+            source["receiver"].update(MODULE._QTP4_ENDPOINT)
+            plan = dataclasses.replace(
+                plan, resolved_plan=dict(plan.resolved_plan, source_json=json.dumps(source)))
+            run_dir = root / "suite" / "measured-01"
+            run_dir.mkdir(parents=True)
+            prep = backend.prepare(plan, run_dir)
+            evidence = backend.prepare_configs(plan, run_dir, prep)
+            backend._capture_sender_nic("before")
+            backend._capture_sender_nic("after")
+
+        commands = [argv for _, _, argv in transport.calls]
+        self.assertFalse(any("qtpulsar2" in argv for argv in commands))
+        binds = [argv[-2:] for argv in commands if "/usr/bin/python3" in argv
+                 and any(item.endswith("/probe_sender_endpoint.py") for item in argv)]
+        self.assertEqual(binds, [["174.0.1.100", "45871"], ["174.0.1.100", "55871"]])
+        captures = [argv for argv in commands if "/usr/bin/python3" in argv
+                    and any(item.endswith("/capture_nic_counters.py") for item in argv)]
+        self.assertEqual(len(captures), 2)
+        self.assertTrue(all("qtpulsar1" in argv for argv in captures))
+        self.assertEqual([p["cpu"] for p in evidence["same_host_sender_placement"]],
+                         [12, 13])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc and taskset")
+    def test_guarded_sender_supervisor_records_affinity_and_stops_only_its_child(self):
+        cpu = min(os.sched_getaffinity(0))
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            script = root / "supervise.py"
+            script.write_text(MODULE.build_process_supervisor())
+            commands = ["/usr/bin/taskset", "-c", str(cpu), sys.executable, "-B",
+                        str(script), "--guarded-sender", str(root / "sender101.exit"),
+                        sys.executable, "-B", "-c", "import time; time.sleep(30)"]
+            child = subprocess.Popen(commands, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            inspect = [sys.executable, "-B", str(script), "--inspect-sender",
+                       str(root / "sender101.process.json")]
+            try:
+                deadline = time.monotonic() + 5
+                while not (root / "sender101.process.json").is_file():
+                    self.assertIsNone(child.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                active = json.loads(subprocess.check_output(inspect, text=True))
+                self.assertEqual(active["cpu_affinity"], [cpu])
+                self.assertEqual(active["supervisor_pid"], child.pid)
+                self.assertNotEqual(active["pid"], child.pid)
+                self.assertTrue(active["child_live"])
+                self.assertTrue(active["supervisor_live"])
+                (root / "sender101.stop").touch()
+                self.assertEqual(child.wait(timeout=5), 143)
+                finished = json.loads(subprocess.check_output(inspect, text=True))
+                self.assertEqual(finished["returncode"], 143)
+                self.assertFalse(finished["child_live"])
+                self.assertFalse(finished["supervisor_live"])
+                self.assertEqual(finished["pid"], active["pid"])
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                child.communicate(timeout=5)
+
     def test_busy_sender_endpoint_is_environment_blocker_before_rings(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -3645,6 +4257,113 @@ class Task8cRatePointTest(unittest.TestCase):
         self.assertEqual(result["TEST_RESULT"], "PRODUCT_FAIL")
         self.assertEqual(result["failure"]["stage"], "SENDERS_RUNNING")
 
+    def test_sender_pacing_failure_preserves_receive_closure_in_compact_result(self):
+        plan = dataclasses.replace(
+            make_plan(1.0, 10, pipeline_stage="receive", compute_consumer="dbnull"),
+            receiver_host="qtpulsar4", group_count=10, preparation_groups=1,
+            unpack_start_delay_seconds=1,
+        )
+        backend = ReceiveClosureBackend(11, 11, published=22, raw_bytes=90816)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            suite = MODULE.run_rate_sequence(plan, lambda: backend, root, 0, 1, "pacing")
+            measured = json.loads((root / "pacing/runs/measured-01.json").read_text())
+        self.assertEqual(suite["TEST_RESULT"], "PRODUCT_FAIL")
+        self.assertIn("COLLECTING", backend.calls)
+        self.assertEqual(measured["failure"]["stage"], "SENDERS_RUNNING")
+        self.assertEqual(measured["sender_validation"]["status"], "FAIL")
+        self.assertEqual(len(measured["sender_validation"]["failures"]), 2)
+        self.assertEqual(measured["receiver_validation"]["status"], "PASS")
+        self.assertEqual(measured["receiver_validation"]["expected_packets"], 22)
+        self.assertEqual([item["actual_payload_gbps"] for item in measured["senders"]],
+                         [0.48, 0.48])
+        self.assertEqual(measured["statistics"]["receiver"]["accepted"], 22)
+        self.assertEqual(measured["statistics"]["raw"]["transferred_bytes"], 90816)
+        self.assertEqual(measured["cleanup"]["CLEANUP_RESULT"], "PASS")
+
+    def test_receive_closure_uses_actual_sender_count_and_keeps_both_failures(self):
+        plan = dataclasses.replace(
+            make_plan(1.0, 10, pipeline_stage="receive", compute_consumer="dbnull"),
+            receiver_host="qtpulsar4", group_count=10, preparation_groups=1,
+            unpack_start_delay_seconds=1,
+        )
+        cases = (
+            (21, 86688, "PASS", []),
+            (20, 82560, "FAIL", ["receiver.accepted", "receiver.published"]),
+            (21, 86687, "FAIL", ["raw.transferred_bytes"]),
+        )
+        for published, raw_bytes, status, mismatches in cases:
+            with self.subTest(published=published, raw_bytes=raw_bytes):
+                backend = ReceiveClosureBackend(11, 10, published=published, raw_bytes=raw_bytes)
+                with tempfile.TemporaryDirectory() as directory:
+                    result = MODULE.RatePointController(
+                        backend, pathlib.Path(directory), run_id="closure"
+                    ).run(plan)
+                self.assertEqual(result["TEST_RESULT"], "PRODUCT_FAIL")
+                self.assertIn("COLLECTING", backend.calls)
+                self.assertEqual(result["sender_validation"]["actual_sent_packets"], 21)
+                self.assertEqual(result["failure"]["stage"], "SENDERS_RUNNING")
+                receiver = result["receiver_validation"]
+                self.assertEqual(receiver["expected_packets"], 21)
+                self.assertEqual(receiver["status"], status)
+                if mismatches:
+                    self.assertEqual(
+                        [m["field"] for m in json.loads(receiver["failure"]["stderr"])],
+                        mismatches,
+                    )
+
+    def test_missing_actual_sent_count_does_not_fall_back_to_plan(self):
+        plan = dataclasses.replace(
+            make_plan(1.0, 10, pipeline_stage="receive", compute_consumer="dbnull"),
+            receiver_host="qtpulsar4", group_count=10, preparation_groups=1,
+            unpack_start_delay_seconds=1,
+        )
+        backend = ReceiveClosureBackend(11, None, published=22, raw_bytes=90816)
+        with tempfile.TemporaryDirectory() as directory:
+            result = MODULE.RatePointController(
+                backend, pathlib.Path(directory), run_id="unknown"
+            ).run(plan)
+        self.assertIn("COLLECTING", backend.calls)
+        self.assertIsNone(result["sender_validation"]["actual_sent_packets"])
+        self.assertEqual(result["receiver_validation"]["status"], "UNAVAILABLE")
+        self.assertIsNone(result["receiver_validation"]["expected_packets"])
+        self.assertEqual(result["statistics"]["raw"]["transferred_bytes"], 90816)
+        self.assertNotEqual(result["TEST_RESULT"], "PASS")
+
+    def test_sender_pacing_gate_still_enforces_two_percent(self):
+        plan = dataclasses.replace(
+            make_plan(1.0, 10, pipeline_stage="receive", compute_consumer="dbnull"),
+            receiver_host="qtpulsar4", group_count=10,
+        )
+        for rate, overall in ((0.491, "PASS"), (0.489, "PRODUCT_FAIL")):
+            with self.subTest(rate=rate):
+                backend = ReceiveClosureBackend(
+                    10, 10, published=20, raw_bytes=82560, rates=(rate, 0.5)
+                )
+                with tempfile.TemporaryDirectory() as directory:
+                    result = MODULE.RatePointController(
+                        backend, pathlib.Path(directory), run_id="threshold"
+                    ).run(plan)
+                self.assertEqual(result["TEST_RESULT"], overall)
+                self.assertEqual(result["receiver_validation"]["status"], "PASS")
+
+    def test_collection_error_does_not_overwrite_sender_failure(self):
+        plan = dataclasses.replace(
+            make_plan(1.0, 10, pipeline_stage="receive", compute_consumer="dbnull"),
+            receiver_host="qtpulsar4", group_count=10,
+        )
+        backend = ReceiveClosureBackend(10, 10, published=20, raw_bytes=82560)
+        backend.fail_stage = "COLLECTING"
+        with tempfile.TemporaryDirectory() as directory:
+            result = MODULE.RatePointController(
+                backend, pathlib.Path(directory), run_id="collection-error"
+            ).run(plan)
+        self.assertEqual(result["failure"]["stage"], "SENDERS_RUNNING")
+        self.assertEqual(result["sender_validation"]["actual_sent_packets"], 20)
+        self.assertEqual(result["receiver_validation"]["status"], "UNAVAILABLE")
+        self.assertEqual(result["receiver_validation"]["failure"]["stage"], "COLLECTING")
+        self.assertNotIn("statistics", result)
+
     def test_missing_pipeline_statistics_is_not_reported_as_pass(self):
         class MissingStatisticsBackend(FakeBackend):
             def collect(self, plan, run_dir):
@@ -3806,6 +4525,81 @@ class Task8cRatePointTest(unittest.TestCase):
                 backend.start_senders(make_plan(1.0, 10.0), run_dir)
             backend.cleanup(MODULE.RunResources(), run_dir)
         self.assertTrue(transport.started_process.terminated)
+
+    def test_same_host_sender_launch_records_remote_pids_and_stops_by_shard(self):
+        class Transport(RecordingTransport):
+            def __init__(self):
+                super().__init__()
+                self.stopped = set()
+                self.runners = []
+
+            def start(self, argv, stdout_path):
+                self.calls.append(("start", "SENDERS_WAITING", list(argv)))
+                proc = PolledProcess(None)
+                self.runners.append(proc)
+                return proc
+
+            def run(self, argv, stage, check=True):
+                if "/usr/bin/touch" in argv:
+                    self.stopped.add(pathlib.Path(argv[-1]).stem)
+                if "--inspect-sender" in argv:
+                    self.calls.append(("run", stage, list(argv)))
+                    i = 0 if argv[-1].endswith("/sender101.process.json") else 1
+                    role = ("sender101", "sender102")[i]
+                    if i >= len(self.runners):
+                        return subprocess.CompletedProcess(argv, 3, "", "")
+                    live = role not in self.stopped
+                    if not live:
+                        self.runners[i].returncode = 143
+                    launch = [value for operation, _, value in self.calls
+                              if operation == "start"][i]
+                    child_argv = launch[launch.index("--guarded-sender") + 2:]
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({
+                        "host": "qtpulsar1", "role": role, "uid": 1000,
+                        "pid": 100 + i, "start_ticks": 300 + i,
+                        "supervisor_pid": 200 + i, "supervisor_start_ticks": 400 + i,
+                        "argv": child_argv, "exe": child_argv[0], "cpu_affinity": [12 + i],
+                        "numa_node": 1, "state": "RUNNING" if live else "EXITED",
+                        "child_live": live, "supervisor_live": live,
+                        "started_utc": "2030-01-01T00:00:00Z",
+                        "ended_utc": None if live else "2030-01-01T00:00:01Z",
+                        "returncode": None if live else 143,
+                    }), "")
+                return super().run(argv, stage, check)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            backend = MODULE.SshBackend(transport=Transport(), project_root=SCRIPT.parents[1],
+                                        known_hosts=root / "hosts", receiver_host="qtpulsar4")
+            plan = dataclasses.replace(
+                make_plan(40.0, 60.0, compute_consumer="dbnull", pipeline_stage="receive"),
+                receiver_host="qtpulsar4", same_host_sender_cpus=(12, 13),
+                sender_source_port_101=45871, sender_source_port_102=55871,
+            )
+            source = plan.source
+            source["receiver"].update(MODULE._QTP4_ENDPOINT)
+            plan = dataclasses.replace(
+                plan, resolved_plan=dict(plan.resolved_plan, source_json=json.dumps(source)))
+            run_dir = root / "suite" / "measured-01"
+            run_dir.mkdir(parents=True)
+            prep = backend.prepare(plan, run_dir)
+            backend._write_bundle(plan, prep["start_utc"])
+            backend._owned_run_hosts.add("qtpulsar1")
+            backend.start_senders(plan, run_dir)
+            live = json.loads((run_dir / "sender-processes.json").read_text())
+            self.assertEqual([(p["pid"], p["cpu_affinity"]) for p in live],
+                             [(100, [12]), (101, [13])])
+            self.assertEqual([p["argv"][-2].rsplit("/", 1)[-1] for p in live],
+                             ["101.json", "102.json"])
+            cleanup = backend.cleanup(MODULE.RunResources(), run_dir)
+            ended = json.loads((run_dir / "sender-processes.json").read_text())
+            self.assertEqual(backend.transport.stopped, {"sender101", "sender102"})
+            self.assertEqual([(p["pid"], p["returncode"]) for p in ended],
+                             [(100, 143), (101, 143)])
+            self.assertEqual(cleanup["CLEANUP_RESULT"], "PASS")
+            starts = [v for operation, _, v in backend.transport.calls if operation == "start"]
+            self.assertTrue(all("qtpulsar1" in v and "/usr/bin/taskset" in v for v in starts))
+            self.assertFalse(any("qtpulsar2" in v for _, _, v in backend.transport.calls))
 
     def test_one_sender_early_exit_immediately_aborts_the_other_sender(self):
         backend = MODULE.SshBackend(transport=RecordingTransport())

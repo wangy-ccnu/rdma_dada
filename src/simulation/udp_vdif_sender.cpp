@@ -1,5 +1,7 @@
 #include "rdma_dada/simulation/udp_vdif_sender.h"
 
+#include "rdma_dada/modules/vdif_unpack/project_vdif_v1.h"
+#include "rdma_dada/simulation/paced_vdif_transport.h"
 #include "rdma_dada/simulation/vdif_sender_batch.h"
 #include "rdma_dada/simulation/vdif_sender_rate.h"
 
@@ -32,9 +34,13 @@ bool Fail(const std::string& message, std::string* error) {
 
 class SocketHandle {
 public:
-    explicit SocketHandle(int value) : value_(value) {}
+    explicit SocketHandle(int value = -1) : value_(value) {}
     ~SocketHandle() { if (value_ >= 0) close(value_); }
     int get() const { return value_; }
+    void reset(int value) {
+        if (value_ >= 0) close(value_);
+        value_ = value;
+    }
 private:
     int value_;
 };
@@ -97,9 +103,67 @@ bool MonotonicNowNs(std::uint64_t* result, std::string* error) {
     return true;
 }
 
+class SenderProgress {
+public:
+    SenderProgress(const VdifSenderSimConfig& config, std::ostream& output)
+        : config_(config), output_(output),
+          station_count_(config.schema_version == 3U ?
+                         config.station_ids.size() : 1U) {}
+
+    void AddAccepted(std::uint32_t count) { accepted_packets_ += count; }
+
+    void Sample(std::uint64_t now_ns) {
+        if (now_ns - last_emit_ns_ >= UINT64_C(1000000000)) Emit(now_ns);
+    }
+
+    void EmitNow() {
+        std::uint64_t now_ns = 0;
+        if (MonotonicNowNs(&now_ns, nullptr)) Emit(now_ns);
+    }
+
+private:
+    void Emit(std::uint64_t monotonic_ns) {
+        last_emit_ns_ = monotonic_ns;
+        const auto utc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const std::uint64_t groups = station_count_ == 0U ? 0U :
+            accepted_packets_ / station_count_;
+        modules::vdif_unpack::ProjectVdifHeader header = {};
+        std::ostringstream row;
+        row << "{\"record_type\":\"sender_progress\",\"utc_ns\":" << utc_ns
+            << ",\"monotonic_ns\":" << monotonic_ns
+            << ",\"accepted_packets\":" << accepted_packets_
+            << ",\"completed_station_groups\":" << groups;
+        if (groups != 0U && BuildVdifSenderHeaderFromValidatedConfig(
+                config_, groups - 1U, config_.station_id, &header, nullptr)) {
+            row << ",\"last_complete_vdif_epoch\":"
+                << static_cast<unsigned int>(header.reference_epoch)
+                << ",\"last_complete_vdif_seconds\":"
+                << header.seconds_from_reference_epoch
+                << ",\"last_complete_vdif_frame\":"
+                << header.frame_number_within_second
+                << ",\"last_complete_vdif_ordinal\":" << groups - 1U;
+        } else {
+            row << ",\"last_complete_vdif_epoch\":null"
+                << ",\"last_complete_vdif_seconds\":null"
+                << ",\"last_complete_vdif_frame\":null"
+                << ",\"last_complete_vdif_ordinal\":null";
+        }
+        row << "}\n";
+        output_ << row.str() << std::flush;
+    }
+
+    const VdifSenderSimConfig& config_;
+    std::ostream& output_;
+    const std::size_t station_count_;
+    std::uint64_t accepted_packets_ = 0;
+    std::uint64_t last_emit_ns_ = 0;
+};
+
 bool WaitUntilMonotonic(std::uint64_t deadline_ns,
                         bool* overrun,
-                        std::string* error) {
+                        std::string* error,
+                        std::uint64_t* reached_ns = nullptr) {
     bool late_on_entry = false;
     bool first_check = true;
     for (;;) {
@@ -111,6 +175,7 @@ bool WaitUntilMonotonic(std::uint64_t deadline_ns,
         }
         if (now >= deadline_ns) {
             if (overrun) *overrun = late_on_entry;
+            if (reached_ns) *reached_ns = now;
             return true;
         }
         const std::uint64_t remaining = deadline_ns - now;
@@ -156,10 +221,10 @@ bool SendOne(int socket_fd, const VdifPacketView& packet,
 }
 
 #if defined(__linux__)
-bool SendBatch(int socket_fd, const VdifSenderBatch& batch,
-               std::vector<iovec>* vectors,
-               std::vector<mmsghdr>* messages,
-               VdifSenderStats* stats, std::string* error) {
+std::uint32_t SendBatch(int socket_fd, const VdifSenderBatch& batch,
+                        std::vector<iovec>* vectors,
+                        std::vector<mmsghdr>* messages,
+                        VdifSenderStats* stats, std::string* error) {
     for (std::uint32_t i = 0; i < batch.size(); ++i) {
         (*vectors)[i].iov_base = const_cast<std::uint8_t*>(batch.packet(i).data);
         (*vectors)[i].iov_len = batch.packet(i).bytes;
@@ -173,14 +238,19 @@ bool SendBatch(int socket_fd, const VdifSenderBatch& batch,
                                   batch.size() - offset, 0);
         if (sent < 0) {
             if (errno == EINTR) continue;
-            return Fail(std::string("sendmmsg failed: ") +
-                        std::strerror(errno), error);
+            Fail(std::string("sendmmsg failed: ") + std::strerror(errno), error);
+            return offset;
         }
-        if (sent == 0) return Fail("sendmmsg returned zero messages", error);
+        if (sent == 0) {
+            Fail("sendmmsg returned zero messages", error);
+            return offset;
+        }
         for (int i = 0; i < sent; ++i) {
             if ((*messages)[offset + i].msg_len !=
-                (*vectors)[offset + i].iov_len)
-                return Fail("sendmmsg reported a short UDP record", error);
+                (*vectors)[offset + i].iov_len) {
+                Fail("sendmmsg reported a short UDP record", error);
+                return offset + static_cast<std::uint32_t>(i);
+            }
         }
         offset += static_cast<std::uint32_t>(sent);
         if (offset < batch.size()) {
@@ -188,25 +258,47 @@ bool SendBatch(int socket_fd, const VdifSenderBatch& batch,
             stats->retried_packets += batch.size() - offset;
         }
     }
-    return true;
+    return offset;
 }
 #endif
 
-}  // namespace
+class UdpTransport final : public PacedVdifTransport {
+public:
+    const char* Backend() const override {
+#if defined(__linux__)
+        return "SENDMMSG";
+#else
+        return "SEND";
+#endif
+    }
+    bool Initialize(const VdifSenderSimConfig& config, std::string* error) override;
+    VdifSenderBatch* Acquire(std::string*) override { return &batch_; }
+    std::uint32_t Send(VdifSenderBatch& batch, VdifSenderStats* stats,
+                       std::string* error) override {
+#if defined(__linux__)
+        return SendBatch(socket_fd.get(), batch, &vectors_, &messages_, stats, error);
+#else
+        (void) stats;
+        std::uint32_t accepted = 0;
+        for (; accepted < batch.size(); ++accepted) {
+            if (!SendOne(socket_fd.get(), batch.packet(accepted), error)) break;
+        }
+        return accepted;
+#endif
+    }
+    bool Drain(VdifSenderStats*, std::string*) override { return true; }
+private:
+    SocketHandle socket_fd;
+    VdifSenderBatch batch_;
+#if defined(__linux__)
+    std::vector<iovec> vectors_;
+    std::vector<mmsghdr> messages_;
+#endif
+};
 
-bool RunUdpVdifSender(const VdifSenderSimConfig& config,
-                      VdifSenderStats* stats,
-                      std::string* error) {
-    if (!stats) return Fail("sender statistics pointer is null", error);
-    *stats = VdifSenderStats();
-    if ((config.schema_version != 2U && config.schema_version != 3U) ||
-        config.mode != "PACED")
-        return Fail("paced UDP runtime requires schema v2/v3 PACED config", error);
-    if (!config.drop_groups.empty() || !config.duplicate_groups.empty() ||
-        !config.invalid_header_groups.empty())
-        return Fail("paced all-valid runtime does not accept fault lists", error);
-
-    SocketHandle socket_fd(socket(AF_INET, SOCK_DGRAM, 0));
+bool UdpTransport::Initialize(const VdifSenderSimConfig& config,
+                              std::string* error) {
+    socket_fd.reset(socket(AF_INET, SOCK_DGRAM, 0));
     if (socket_fd.get() < 0)
         return Fail(std::string("socket: ") + std::strerror(errno), error);
     sockaddr_in source = {};
@@ -236,10 +328,33 @@ bool RunUdpVdifSender(const VdifSenderSimConfig& config,
         return Fail(std::string("connect destination: ") +
                     std::strerror(errno), error);
 
-    VdifSenderBatch batch;
-    if (!batch.Initialize(config, error)) return false;
+    if (!batch_.Initialize(config, error)) return false;
+#if defined(__linux__)
+    vectors_.resize(batch_.capacity());
+    messages_.resize(batch_.capacity());
+#endif
+    return true;
+}
+
+bool RunPacedVdifSenderImpl(const VdifSenderSimConfig& config,
+                            PacedVdifTransport& transport,
+                            VdifSenderStats* stats,
+                            std::string* error, SenderProgress* progress) {
+    if (!stats) return Fail("sender statistics pointer is null", error);
+    *stats = VdifSenderStats();
+    stats->backend = transport.Backend();
+    if ((config.schema_version != 2U && config.schema_version != 3U) ||
+        config.mode != "PACED")
+        return Fail("paced UDP runtime requires schema v2/v3 PACED config", error);
+    if (!config.drop_groups.empty() || !config.duplicate_groups.empty() ||
+        !config.invalid_header_groups.empty())
+        return Fail("paced all-valid runtime does not accept fault lists", error);
+    if (!transport.Initialize(config, error)) return false;
+    VdifSenderBatch* batch = transport.Acquire(error);
+    if (!batch) return false;
+    const std::uint32_t capacity = batch->capacity();
     {
-        const VdifPacketView& first = batch.packet(0);
+        const VdifPacketView& first = batch->packet(0);
         const std::size_t prefix_bytes = std::min<std::size_t>(
             4U, first.bytes - 32U);
         std::ostringstream prefix;
@@ -277,44 +392,41 @@ bool RunUdpVdifSender(const VdifSenderSimConfig& config,
     stats->station_ids = stations;
     stats->station_scheduled_packets.assign(stations.size(), config.group_count);
     stats->station_sent_packets.assign(stations.size(), 0U);
-#if defined(__linux__)
-    stats->backend = "SENDMMSG";
-    std::vector<iovec> vectors(batch.capacity());
-    std::vector<mmsghdr> messages(batch.capacity());
-#else
-    stats->backend = "SEND";
-#endif
-
     std::uint64_t first_packet = 0;
     std::uint64_t cumulative_bytes = 0;
     while (first_packet < scheduled_packets) {
         const std::uint64_t remaining = scheduled_packets - first_packet;
         const std::uint32_t count = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(remaining, batch.capacity()));
+            std::min<std::uint64_t>(remaining, capacity));
         std::uint64_t deadline = 0;
         if (!ComputePayloadDeadlineNs(rate_plan, cumulative_bytes,
                                       &deadline, error)) return false;
         bool overrun = false;
-        if (!WaitUntilMonotonic(deadline, &overrun, error)) return false;
+        std::uint64_t reached_ns = 0;
+        if (!WaitUntilMonotonic(deadline, &overrun, error,
+                                progress ? &reached_ns : nullptr)) return false;
         if (overrun && first_packet != 0) ++stats->overrun_batches;
-        if (!batch.Prepare(first_packet, count, error)) return false;
+        if (progress) progress->Sample(reached_ns);
+        if (first_packet != 0) {
+            batch = transport.Acquire(error);
+            if (!batch) return false;
+        }
+        if (!batch->Prepare(first_packet, count, error)) return false;
         if (first_packet == 0 &&
             !MonotonicNowNs(&stats->first_send_monotonic_ns, error))
             return false;
+        const std::uint32_t accepted = transport.Send(*batch, stats, error);
+        if (accepted > count) return Fail("invalid transport packet count", error);
+        if (progress) progress->AddAccepted(accepted);
+        if (accepted != count) {
 #if defined(__linux__)
-        if (!SendBatch(socket_fd.get(), batch, &vectors, &messages,
-                       stats, error)) {
+            // The legacy summary closes only after full batches.
             stats->failed_packets += count;
+#else
+            stats->failed_packets += count - accepted;
+#endif
             return false;
         }
-#else
-        for (std::uint32_t i = 0; i < count; ++i) {
-            if (!SendOne(socket_fd.get(), batch.packet(i), error)) {
-                stats->failed_packets += count - i;
-                return false;
-            }
-        }
-#endif
         if (first_packet + count == scheduled_packets &&
             !MonotonicNowNs(&stats->last_send_monotonic_ns, error))
             return false;
@@ -323,11 +435,11 @@ bool RunUdpVdifSender(const VdifSenderSimConfig& config,
         for (std::uint32_t i = 0; i < count; ++i) {
             if (cumulative_bytes >
                 std::numeric_limits<std::uint64_t>::max() -
-                    batch.packet(i).bytes)
+                    batch->packet(i).bytes)
                 return Fail("sent payload byte counter exceeds uint64 range",
                             error);
-            cumulative_bytes += batch.packet(i).bytes;
-            const std::uint32_t station_index = batch.packet(i).station_index;
+            cumulative_bytes += batch->packet(i).bytes;
+            const std::uint32_t station_index = batch->packet(i).station_index;
             if (station_index >= stats->station_sent_packets.size())
                 return Fail("batch emitted an invalid Station index", error);
             ++stats->station_sent_packets[station_index];
@@ -335,6 +447,7 @@ bool RunUdpVdifSender(const VdifSenderSimConfig& config,
         stats->payload_bytes = cumulative_bytes;
         first_packet += count;
     }
+    if (!transport.Drain(stats, error)) return false;
     std::uint64_t completion_deadline = 0;
     if (!ComputePayloadDeadlineNs(rate_plan, cumulative_bytes,
                                   &completion_deadline, error)) return false;
@@ -348,6 +461,29 @@ bool RunUdpVdifSender(const VdifSenderSimConfig& config,
         return Fail("sent packet count differs from scheduled packet count",
                     error);
     return true;
+}
+
+}  // namespace
+
+bool RunUdpVdifSender(const VdifSenderSimConfig& config,
+                      VdifSenderStats* stats,
+                      std::string* error,
+                      std::ostream* progress_output) {
+    UdpTransport transport;
+    return RunPacedVdifSender(config, transport, stats, error, progress_output);
+}
+
+bool RunPacedVdifSender(const VdifSenderSimConfig& config,
+                        PacedVdifTransport& transport,
+                        VdifSenderStats* stats, std::string* error,
+                        std::ostream* progress_output) {
+    if (!progress_output)
+        return RunPacedVdifSenderImpl(config, transport, stats, error, nullptr);
+    SenderProgress progress(config, *progress_output);
+    progress.EmitNow();
+    const bool ok = RunPacedVdifSenderImpl(config, transport, stats, error, &progress);
+    progress.EmitNow();
+    return ok;
 }
 
 std::string FormatVdifSenderStatsJson(const VdifSenderSimConfig& config,
@@ -407,8 +543,13 @@ std::string FormatVdifSenderStatsJson(const VdifSenderSimConfig& config,
            << "\"batch_packets\":" << config.batch_packets << ','
            << "\"payload_mode\":\"" << config.payload_mode << "\","
            << "\"payload_prefix_hex\":\"" << stats.payload_prefix_hex << "\","
-           << "\"backend\":\"" << stats.backend << "\"}"
-           << std::endl;
+           << "\"backend\":\"" << stats.backend << "\"";
+    if (stats.backend == "RAW_PACKET") {
+        output << ",\"tx_posted_packets\":" << stats.tx_posted_packets
+               << ",\"tx_completed_packets\":" << stats.tx_completed_packets
+               << ",\"tx_cq_errors\":" << stats.tx_cq_errors;
+    }
+    output << '}' << std::endl;
     return output.str();
 }
 
