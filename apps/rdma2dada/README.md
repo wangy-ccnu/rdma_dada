@@ -17,6 +17,15 @@ tuning options; no geometry-changing override exists.
 `--preflight-only` validates the plan and receiver device without accessing the
 ring.
 
+`--diagnostics raw-ring-wait` enables `receiver_raw_wait` JSON lines on stdout
+from the existing main thread, with UTC and monotonic timestamps, accepted and
+published record counts, published block count, and successfully reposted WRs.
+Acquisition totals and maxima include calls that have returned; an acquisition
+still waiting for a PSRDADA block is reported separately with its monotonic start
+and elapsed time. Sampling runs once a second after startup and snapshots the
+counters before and after shutdown. The option does not change queue or ring
+geometry and is off by default.
+
 The RAW_PACKET flow matches only destination MAC, destination IPv4 and
 destination UDP port. Source MAC, IPv4 and UDP port are wildcarded so packets
 from every configured FPGA/Station reach the same receive queue.

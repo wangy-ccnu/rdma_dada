@@ -635,6 +635,94 @@ class NonzeroSenderTransport(ExpiringStartTransport):
 
 
 class Task8cRatePointTest(unittest.TestCase):
+    def test_qtp4_60g_profile_defaults_to_parallel_and_accepts_serial_control(self):
+        argv = [
+            "--dry-run", "--aggregate-gbps", "60", "--duration-seconds", "60",
+            "--receiver-host", "qtpulsar4", "--pipeline-stage", "unpack",
+            "--compute-consumer", "dbnull", "--direct-unpack-nt",
+            "--qtp4-buffer-profile", "one-second-60g", "--allow-numa-file-cache",
+            "--worker-cpu-list", "14,15,16,17,18,12,21,22,23,19",
+            "--receiver-poll-cpu", "13", "--sink-cpu-list", "20", "--numa-node", "1",
+            "--sender-source-port-101", "45871", "--sender-source-port-102", "55871",
+            "--sender-backend", "RAW_PACKET", "--same-host-sender-cpus", "12",
+            "--unpack-start-delay-seconds", "1",
+        ]
+        for extra, mode in (([], "parallel"),
+                            (["--unpack-missing-fill-mode", "serial"], "serial")):
+            with self.subTest(mode=mode), mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(MODULE.main(argv + extra), 0)
+                request = json.loads(output.getvalue())
+                self.assertEqual(request["unpack_missing_fill_mode"], mode)
+                self.assertTrue(request["allow_numa_file_cache"])
+                self.assertEqual(request["same_host_sender_cpus"], [12])
+        for flag, value in (("--aggregate-gbps", "65"), ("--same-host-sender-cpus", "12,15"),
+                            ("--receiver-poll-cpu", "15"), ("--sender-backend", "SENDMMSG")):
+            changed = list(argv)
+            changed[changed.index(flag) + 1] = value
+            with self.subTest(changed=(flag, value)), self.assertRaises(ValueError):
+                MODULE.main(changed)
+
+    def test_qtp4_60g_bundle_launches_atfp_and_guards_unverified_worker_exit(self):
+        base = make_plan(60.0, 60.0, compute_consumer="dbnull", pipeline_stage="unpack",
+                         raw_ring_blocks=74, compute_ring_blocks=75)
+        source = base.source
+        source["blocks"] = {"window_blocks": 74}
+        plan = dataclasses.replace(
+            base, resolved_plan=dict(base.resolved_plan, source_json=json.dumps(source)),
+            receiver_host="qtpulsar4", direct_unpack_nt=True,
+            qtp4_buffer_profile="one-second-60g", unpack_missing_fill_mode="serial",
+            reorder_horizon_groups=795, same_host_sender_cpus=(12,), sender_backend="RAW_PACKET",
+        )
+        bundle = MODULE.build_qths_bundle(plan, "/tmp/task8c-60g-test", raw_ring_occupancy=True)
+        self.assertIn("--missing-fill-mode serial", bundle["start.sh"])
+        self.assertIn("--diagnostics raw-ring-wait", bundle["start.sh"])
+        self.assertIn("'key': '00d4', 'blocks': 75", bundle["verify_ring_keys_absent.py"])
+        self.assertLess(bundle["start.sh"].index('touch "$run_dir/worker.launching"'),
+                        bundle["start.sh"].index('"$run_dir/worker.exit"'))
+        self.assertIn('launch attempted but no PID or exit evidence', bundle["cleanup.sh"])
+        with self.assertRaises(ValueError):
+            MODULE.build_qths_bundle(dataclasses.replace(plan, reorder_horizon_groups=525),
+                                     "/tmp/task8c-60g-test", raw_ring_occupancy=True)
+
+    def test_qtp4_direct_result_does_not_count_zero_filled_output_as_no_loss(self):
+        plan = dataclasses.replace(
+            make_plan(60.0, 60.0, compute_consumer="dbnull", pipeline_stage="unpack"),
+            receiver_host="qtpulsar4", direct_unpack_nt=True, group_count=10,
+            unpack_missing_fill_mode="serial",
+        )
+        result = {
+            "schema_version": 1, "config_id": "a" * 64, "geometry_id": "b" * 64, "pid": 123,
+            "input_key": 210, "output_key": 212, "payload_storage": "direct-compute-ring",
+            "ok": True, "input_eod": True, "eod": True, "expected_groups": 10,
+            "emitted_bytes": 81920, "station_ids": [101, 102],
+            "station_accepted_packets": [10, 10], "station_highest_ordinals": [9, 9],
+            "payload_copy": {"requested_mode": "non-temporal", "effective_mode": "non-temporal",
+                             "nt_bytes": 81920, "cached_bytes": 0, "store_fence_count": 10},
+            "storage": {
+                "payload_storage": "direct-compute-ring", "private_payload_bytes": 0,
+                "direct_active_reservations": 0, "direct_adapter_active_reservations": 0,
+                "direct_reserved_blocks": 1, "direct_published_blocks": 1,
+                "direct_ownership_uncertain": False, "fail_stop_owner_cleanup_required": False,
+                "received_records": 20, "accepted_packets": 20, "duplicate_packets": 0,
+                "late_packets": 0, "missing_station_packets": 0, "expected_station_packets": 20,
+                "emitted_bytes": 81920, "emitted_blocks": 1, "payload_copy_bytes": 81920,
+                "missing_fill_mode": "serial",
+            },
+        }
+        MODULE._validate_direct_nt_result(plan, result, 123)
+        with self.assertRaises(MODULE.StageError) as wrong_mode:
+            MODULE._validate_direct_nt_result(
+                dataclasses.replace(plan, unpack_missing_fill_mode="parallel"), result, 123)
+        self.assertIn("storage.missing_fill_mode", wrong_mode.exception.stderr)
+        result["station_accepted_packets"] = [9, 10]
+        result["storage"].update(received_records=19, accepted_packets=19,
+                                 missing_station_packets=1, payload_copy_bytes=77824)
+        result["payload_copy"]["nt_bytes"] = 77824
+        with self.assertRaises(MODULE.StageError) as loss:
+            MODULE._validate_direct_nt_result(plan, result, 123)
+        self.assertEqual(loss.exception.classification, "PERFORMANCE_FAIL")
+        self.assertIn("storage.missing_station_packets", loss.exception.stderr)
+
     def test_qtpulsar4_receive_preflight_targets_only_selected_hosts(self):
         source = json.loads(PRODUCTION_MULTI_STATION_CONFIG.read_text())
         source["receiver"].update(

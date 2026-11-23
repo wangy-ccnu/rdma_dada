@@ -80,7 +80,16 @@ Linux 上用 `-DBUILD_RAW_PACKET_SENDER=ON` 额外构建
 `--receiver-host qtpulsar4 --pipeline-stage receive --compute-consumer dbnull`，
 配合 `--same-host-sender-cpus CPU,CPU` 和 `--sender-backend SENDMMSG` 或
 `RAW_PACKET`。RAW_PACKET 也支持只填一个 CPU，由一个发端发送全部 Station。
-该路径只测到 raw ring；发端未达到限速门槛时，仍按实发包数核对接收和 raw 字节闭合。
+该 receive-only 路径只测到 raw ring；发端未达到限速门槛时，仍按实发包数
+核对接收和 raw 字节闭合。
+
+单核 60G ATFP 解包诊断使用 `--qtp4-buffer-profile one-second-60g`，
+配合 `--pipeline-stage unpack --direct-unpack-nt --same-host-sender-cpus 12`。
+此配置固定 60 秒正式＋1 秒准备、469 Station、每块 53 组、raw 74 块和
+compute 75 块，保留接收等待、占用与 unpack 计时证据。默认并行补零；
+相同几何的串行对照用 `--unpack-missing-fill-mode serial`。
+默认内存门槛仅计 NUMA1 空闲页；明确允许估算可回收文件页时才使用
+`--allow-numa-file-cache`，不主动清缓存。
 
 ## 故障注入
 

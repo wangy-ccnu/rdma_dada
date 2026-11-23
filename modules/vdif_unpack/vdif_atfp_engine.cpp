@@ -81,7 +81,7 @@ struct VdifAtfpUnpackEngine::Impl {
     bool has_previous_raw_block_entry;
     AtfpDirectBlockStore* direct_store;
     PayloadCopyMode copy_mode = PayloadCopyMode::Memcpy;
-    bool parallel_missing_fill = false;
+    bool parallel_missing_fill = true;
     struct MissingGroup {
         std::uint64_t offset;
         const std::uint8_t* seen;  // Null for a wholly missing group.
@@ -984,7 +984,7 @@ bool VdifAtfpUnpackEngine::Prepare(const VdifUnpackConfig& config,
     next->geometry.payload_bytes = pipeline.packet_payload_bytes;
     next->direct_store = impl_->direct_store;
     next->copy_mode = impl_->copy_mode;
-    next->parallel_missing_fill = impl_->parallel_missing_fill;
+    next->parallel_missing_fill = next->direct_store && impl_->parallel_missing_fill;
     if (next->parallel_missing_fill)
         next->zero_groups.reserve(static_cast<std::size_t>(groups_per_block));
     next->statistics.copy_mode = impl_->copy_mode;

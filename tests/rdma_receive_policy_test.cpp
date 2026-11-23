@@ -58,6 +58,36 @@ void TestPeriodicReceiveStatusRequiresDebugMode() {
            "debug receive mode retains periodic status work");
 }
 
+void TestRawRingWaitReportsStillBlockedAcquisition() {
+    namespace rdma = rdma_dada::io::rdma;
+    rdma::RawRingWaitTracker tracker;
+    const rdma::RawRingWaitSnapshot initial = tracker.Snapshot();
+    Expect(initial.calls == 0 && initial.completed == 0 && !initial.active(),
+           "no acquisition is initially active");
+
+    tracker.Begin(100);
+    tracker.Finish(105);
+    tracker.Begin(200);
+    const rdma::RawRingWaitSnapshot blocked = tracker.Snapshot();
+    Expect(blocked.calls == 2 && blocked.completed == 1 && blocked.active(),
+           "an acquisition is visible before the blocked call returns");
+    Expect(blocked.active_start_ns == 200 && blocked.ActiveElapsedNs(350) == 150 &&
+               blocked.ActiveElapsedNs(400) == 200,
+           "active elapsed time grows while the same call is still blocked");
+    Expect(blocked.total_ns == 5 && blocked.max_ns == 5,
+           "unfinished raw-ring waits do not pollute completed timing totals");
+
+    tracker.Finish(450);
+    tracker.Begin(500);
+    tracker.Finish(508);
+    const rdma::RawRingWaitSnapshot drained = tracker.Snapshot();
+    Expect(drained.calls == 3 && drained.completed == 3 && !drained.active() &&
+               drained.ActiveElapsedNs(550) == 0,
+           "completed acquisitions clear the active wait");
+    Expect(drained.total_ns == 263 && drained.max_ns == 250,
+           "the long stall is added once and remains the maximum");
+}
+
 void TestRawBlockTailAccounting() {
     namespace rdma = rdma_dada::io::rdma;
     const std::uint64_t record_bytes = 1056;
@@ -214,6 +244,7 @@ void TestDirectRawOutstandingBlockOrder() {
 int main() {
     TestDestinationFilterWildcardsEverySourceField();
     TestPeriodicReceiveStatusRequiresDebugMode();
+    TestRawRingWaitReportsStillBlockedAcquisition();
     TestRawBlockTailAccounting();
     TestDirectRawConfigurationContract();
     TestDirectRawWrongLengthPolicy();
