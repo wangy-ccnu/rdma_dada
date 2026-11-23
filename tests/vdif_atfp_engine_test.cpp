@@ -1181,9 +1181,112 @@ void CompareSemantics(const unpack::VdifAtfpStatistics& a,
 #undef SAME
 }
 
+void TestParallelMissingFillMatchesSerial() {
+    struct TailGuardStore : DirectTestStore {
+        bool Reserve(std::uint64_t sequence, std::uint64_t valid_bytes,
+                     unpack::AtfpDirectBlockLease* lease,
+                     std::string* error) override {
+            if (!DirectTestStore::Reserve(sequence, valid_bytes, lease, error))
+                return false;
+            std::fill(lease->data + valid_bytes, lease->data + lease->capacity, 0x5a);
+            return true;
+        }
+        bool Publish(const unpack::AtfpDirectBlockLease& lease,
+                     std::uint64_t valid_bytes, std::string* error) override {
+            Expect(std::all_of(lease.data + valid_bytes, lease.data + lease.capacity,
+                               [](std::uint8_t byte) { return byte == 0x5a; }),
+                   "zero fill never writes beyond valid tail bytes");
+            return DirectTestStore::Publish(lease, valid_bytes, error);
+        }
+    } serial_store, parallel_store;
+    unpack::VdifAtfpUnpackEngine serial, parallel;
+    std::string error;
+    Expect(!parallel.ConfigureParallelMissingFill(true, &error),
+           "parallel missing fill requires direct storage");
+    auto config = MakeConfig();
+    config.reorder_horizon_groups = 2;
+    if (!(serial.ConfigureDirectStore(&serial_store, &error) &&
+          parallel.ConfigureDirectStore(&parallel_store, &error) &&
+          parallel.ConfigureParallelMissingFill(true, &error) &&
+          ConfigureObservedDirectTestWorkers(&serial, &error) &&
+          ConfigureObservedDirectTestWorkers(&parallel, &error) &&
+          serial.Prepare(config, MakePipeline(), MakeLayout(), &error) &&
+          parallel.Prepare(config, MakePipeline(), MakeLayout(), &error) &&
+          serial.BeginTransfer(MakeTimeline(11), true, false, true, &error) &&
+          parallel.BeginTransfer(MakeTimeline(11), true, false, true, &error))) {
+        Expect(false, "serial and parallel missing-fill engines start: " + error);
+        return;
+    }
+    Expect(!parallel.ConfigureParallelMissingFill(false, &error),
+           "missing fill policy is fixed before Prepare");
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> present;
+    for (unsigned g = 0; g < 11; ++g) {
+        std::vector<std::uint8_t> records;
+        for (unsigned a : {2U, 0U, 1U}) {
+            if (g == 3 || (g == 2 && a == 2) || (g == 10 && a != 1)) continue;
+            present.push_back({g, a});
+            Append(&records, MakeRecord(g, config.antenna_map[a], a));
+        }
+        if (records.empty()) continue;
+        Expect(serial.ConsumeRawBlock(records.data(), records.size(), g, {}, &error) &&
+                   parallel.ConsumeRawBlock(records.data(), records.size(), g, {}, &error),
+               "both modes consume the same inputs: " + error);
+    }
+    Expect(serial.Finish({}, &error) && parallel.Finish({}, &error),
+           "both missing-fill modes finish: " + error);
+    Expect(serial_store.output.size() == 6 && parallel_store.output.size() == 6,
+           "both modes publish through ring wrap and a compact tail");
+    if (serial_store.output.size() == 6 && parallel_store.output.size() == 6) {
+        for (unsigned b = 0; b < 6; ++b) {
+            const auto& actual = parallel_store.output[b];
+            const auto& control = serial_store.output[b];
+            const unsigned groups = b == 5 ? 1 : 2;
+            Expect(actual.first_ordinal == 2 * b && actual.group_count == groups &&
+                       actual.bytes == control.bytes &&
+                       actual.bytes == ExpectedBlock(2 * b, groups, present),
+                   "ordered parallel output matches serial and golden bytes at Publish");
+        }
+    }
+    const auto& a = serial.statistics();
+    const auto& b = parallel.statistics();
+    CompareSemantics(a, b);
+    Expect(a.prepare_missing_parallel_blocks == 0 && b.prepare_missing_parallel_blocks == 2 &&
+               a.prepare_missing.samples == 6 && b.prepare_missing.samples == 6 &&
+               a.prepare_missing_zero_calls == 6 && b.prepare_missing_zero_calls == 6 &&
+               a.prepare_missing_zero_bytes == 240 && b.prepare_missing_zero_bytes == 240,
+           "only blocks with missing payload dispatch zero workers and counters close");
+    Expect(a.parse_workers.samples == b.parse_workers.samples &&
+               a.copy_workers.samples == b.copy_workers.samples &&
+               a.payload_copy.cached_bytes == b.payload_copy.cached_bytes &&
+               b.worker_copy_bytes == b.payload_copy_bytes,
+           "zero work never contributes to parser or copy accounting");
+}
+
+void TestParallelMissingFillDoesNotForceWindowAdvance() {
+    DirectTestStore store;
+    unpack::VdifAtfpUnpackEngine engine;
+    std::string error;
+    if (!(engine.ConfigureDirectStore(&store, &error) &&
+          engine.ConfigureParallelMissingFill(true, &error) &&
+          engine.Configure(MakeConfig(), MakePipeline(), MakeLayout(),
+                           MakeTimeline(8), &error))) {
+        Expect(false, "non-final range test configures: " + error);
+        return;
+    }
+    std::vector<std::uint8_t> batch;
+    Append(&batch, MakeRecord(0, 101, 0));
+    Append(&batch, MakeRecord(4, 101, 0));
+    Expect(!engine.ConsumeRawBlock(batch.data(), batch.size(), 0, {}, &error) &&
+               error == "window pressure reached a non-final output range" &&
+               store.output.empty() && engine.statistics().prepare_missing_parallel_blocks == 0,
+           "full window does not classify late stations as missing ahead of finality");
+    Expect(engine.AbortDirectTransfer(&error), "non-final range fail-stop aborts");
+}
+
 // Variable payloads, source strides and deliberately misaligned external
 // leases expose fixed-4096, partial-line, and full-block-tail-stride bugs.
 void TestVariablePayloadCopyDifferential() {
+    for (const bool parallel_fill : {false, true})
     for (unsigned size : {8U,24U,64U,72U,128U,4096U,4104U,8192U})
     for (unsigned tail : {1U,13U,26U})
     for (auto mode : {unpack::PayloadCopyMode::Memcpy,unpack::PayloadCopyMode::NonTemporal}) {
@@ -1210,9 +1313,14 @@ void TestVariablePayloadCopyDifferential() {
         std::string error;
         Expect(ConfigureObservedDirectTestWorkers(&direct,&error),"variable multiworker selection");
         Expect(direct.ConfigureDirectStore(&store,&error) && direct.ConfigureCopyMode(mode,&error)
+            && direct.ConfigureParallelMissingFill(parallel_fill, &error)
             && direct.Prepare(config,pipeline,layout,&error) && reference.Prepare(config,pipeline,layout,&error),
             "variable engines prepare: "+error);
         auto timeline=MakeTimeline(26+tail); timeline.group_period_ps=pipeline.packet_samples*1000000ULL;
+        const auto missing = [tail](unsigned group, unsigned antenna) {
+            return (group == 3 && antenna == 1) ||
+                   (group == 26 + tail - 1 && antenna != 0);
+        };
         for (bool timing : {false,true}) {
             store.NextTransfer(); store.output.clear();
             Expect(direct.BeginTransfer(timeline,true,false,timing,&error)
@@ -1221,12 +1329,12 @@ void TestVariablePayloadCopyDifferential() {
             std::vector<std::uint8_t> golden;
             for(unsigned first=0;first<26+tail;first+=26)
                 for(unsigned a=0;a<3;++a) for(unsigned g=first;g<std::min(first+26,26+tail);++g)
-                    for(unsigned i=0;i<size;++i) golden.push_back(g==3 && a==1 ? 0 : (g*53+a*41+i+1)&255);
+                    for(unsigned i=0;i<size;++i) golden.push_back(missing(g, a) ? 0 : (g*53+a*41+i+1)&255);
             for(unsigned block=0;block<2;++block) {
                 std::vector<std::uint8_t> records;
                 for(unsigned g=block*26;g<std::min((block+1)*26,26+tail);++g)
                     for(unsigned a : {2U,0U,1U}) {
-                        if(g==3 && a==1) continue;
+                        if (missing(g, a)) continue;
                         auto record=MakeRecord(g,config.antenna_map[a],a);
                         record.resize(32+size); unpack::ProjectVdifHeader header={};
                         Expect(unpack::DecodeProjectVdifV1(record.data(),32,&header,&error),"variable decode");
@@ -1465,6 +1573,7 @@ void TestDirectFutureBlocksAndPressureBarrier(unpack::PayloadCopyMode mode=unpac
 // group4 forces EnsureFits to publish group0..1 before group4 is copied, so
 // positive NT counters here cannot come from the later copy phase.
 void TestStreamingPressurePrefixPublication() {
+    for (bool parallel_fill : {false, true})
     for (auto mode : {unpack::PayloadCopyMode::Memcpy,unpack::PayloadCopyMode::NonTemporal}) {
         if (!unpack::PayloadCopyModeSupported(mode)) {
             std::cout << "streaming pressure NT NOT RUN: unsupported platform\n";
@@ -1510,6 +1619,7 @@ void TestStreamingPressurePrefixPublication() {
             Expect(false,"streaming pressure requires observed three workers: "+error); return;
         }
         Expect(engine.ConfigureCopyMode(mode,&error) && engine.ConfigureDirectStore(&store,&error)
+            && engine.ConfigureParallelMissingFill(parallel_fill, &error)
             && engine.Configure(config,pipeline,layout,timeline,&error),"streaming pressure configures: "+error);
         // A read-only coordinator-owned reference is captured while quiescent.
         // The store reads it synchronously on that same coordinator at Publish.
@@ -1527,6 +1637,8 @@ void TestStreamingPressurePrefixPublication() {
         Expect(engine.ConsumeRawBlock(batch.data(),batch.size(),0,{},&error),"streaming pressure consumes: "+error);
         Expect(store.inspected && store.output.size()==1 && store.output[0].bytes==first_prefix,
                "EnsureFits publishes exactly first prefix block before Finish");
+        Expect(engine.statistics().prepare_missing_parallel_blocks == (parallel_fill ? 1U : 0U),
+               "EnsureFits waits for the configured zero workers before publication");
         Expect(engine.Finish({},&error),"streaming pressure EOD finishes: "+error);
     }
 }
@@ -1928,6 +2040,8 @@ void TestDirectFakeStoreBlockedWaitIsBounded() {
 }  // namespace
 
 int main() {
+    TestParallelMissingFillMatchesSerial();
+    TestParallelMissingFillDoesNotForceWindowAdvance();
     TestStreamingPressurePrefixPublication();
     if(unpack::PayloadCopyModeSupported(unpack::PayloadCopyMode::NonTemporal)) {
         TestDirectClassificationMatchesReference(unpack::PayloadCopyMode::NonTemporal);

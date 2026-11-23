@@ -67,7 +67,7 @@ struct VdifAtfpUnpackEngine::Impl {
         kAccepted = 32U
     };
 
-    enum WorkerPhase { kWorkerIdle, kWorkerParse, kWorkerCopy, kWorkerStop };
+    enum WorkerPhase { kWorkerIdle, kWorkerParse, kWorkerCopy, kWorkerZero, kWorkerStop };
 
     VdifUnpackConfig config;
     PipelineConfig pipeline;
@@ -81,6 +81,14 @@ struct VdifAtfpUnpackEngine::Impl {
     bool has_previous_raw_block_entry;
     AtfpDirectBlockStore* direct_store;
     PayloadCopyMode copy_mode = PayloadCopyMode::Memcpy;
+    bool parallel_missing_fill = false;
+    struct MissingGroup {
+        std::uint64_t offset;
+        const std::uint8_t* seen;  // Null for a wholly missing group.
+    };
+    std::vector<MissingGroup> zero_groups;
+    std::uint8_t* zero_destination = nullptr;
+    std::uint64_t zero_valid_groups = 0U;
     std::vector<PayloadCopyStatistics> worker_copy_statistics;
     std::vector<AtfpDirectBlockLease> direct_leases;
     std::vector<std::uint64_t> physical_generations;
@@ -99,6 +107,7 @@ struct VdifAtfpUnpackEngine::Impl {
     struct WorkerTiming {
         AtfpTimingAggregate elapsed;
         std::uint64_t copy_bytes;
+        std::uint64_t zero_calls;
     };
     std::vector<WorkerTiming> worker_timing;
     std::size_t worker_count;
@@ -236,7 +245,11 @@ struct VdifAtfpUnpackEngine::Impl {
                 first_record + record_count * worker_index / worker_count;
             const std::uint64_t last =
                 first_record + record_count * (worker_index + 1U) / worker_count;
-            if (statistics.timing_diagnostics_enabled && first != last) {
+            if (phase == kWorkerZero) {
+                const std::uint64_t zero_calls = ZeroFillRange(first, last);
+                if (statistics.timing_diagnostics_enabled)
+                    worker_timing[worker_index].zero_calls = zero_calls;
+            } else if (statistics.timing_diagnostics_enabled && first != last) {
                 WorkerTiming& timing = worker_timing[worker_index];
                 timing = WorkerTiming();
                 const std::chrono::steady_clock::time_point begin =
@@ -312,6 +325,17 @@ struct VdifAtfpUnpackEngine::Impl {
         worker_done.wait(lock, [this] {
             return workers_completed == worker_count;
         });
+        if (phase == kWorkerZero) {
+            ++statistics.prepare_missing_parallel_blocks;
+            if (statistics.timing_diagnostics_enabled) {
+                for (const auto& worker : worker_timing) {
+                    statistics.prepare_missing_zero_calls += worker.zero_calls;
+                    statistics.prepare_missing_zero_bytes +=
+                        worker.zero_calls * pipeline.packet_payload_bytes;
+                }
+            }
+            return;
+        }
         if (statistics.timing_diagnostics_enabled) {
             RecordTiming(phase == kWorkerParse ? &statistics.parse_workers
                                                : &statistics.copy_workers,
@@ -592,6 +616,49 @@ struct VdifAtfpUnpackEngine::Impl {
             RecordTiming(&statistics.prepare_missing, begin);
     }
 
+    std::uint64_t ZeroFillRange(std::uint64_t first_antenna,
+                                std::uint64_t last_antenna) const {
+        const auto payload_bytes = static_cast<std::size_t>(pipeline.packet_payload_bytes);
+        std::uint64_t calls = 0U;
+        for (std::uint64_t antenna = first_antenna; antenna < last_antenna; ++antenna) {
+            std::uint8_t* antenna_base =
+                zero_destination + antenna * zero_valid_groups * payload_bytes;
+            for (const auto& group : zero_groups) {
+                if (group.seen && group.seen[antenna] != 0U) continue;
+                std::memset(antenna_base + group.offset * payload_bytes, 0, payload_bytes);
+                ++calls;
+            }
+        }
+        return calls;
+    }
+
+    void PrepareMissingParallel(std::uint8_t* destination,
+                                std::uint64_t valid_groups,
+                                std::uint64_t first, std::uint64_t count) {
+        std::chrono::steady_clock::time_point begin;
+        if (statistics.timing_diagnostics_enabled)
+            begin = std::chrono::steady_clock::now();
+        // The coordinator has already finalized this range. Neither these
+        // borrowed bitmap rows nor the destination lease can change until
+        // RunWorkers returns; workers never decide finality or advance slots.
+        zero_groups.clear();
+        for (std::uint64_t offset = 0; offset < count; ++offset) {
+            const std::uint64_t ordinal = first + offset;
+            const GroupSlot* active = ActiveSlot(ordinal);
+            if (active && active->seen_count == pipeline.nant) continue;
+            zero_groups.push_back({offset, active ? Seen(SlotIndex(ordinal), 0U) : nullptr});
+        }
+        if (!zero_groups.empty()) {
+            zero_destination = destination;
+            zero_valid_groups = valid_groups;
+            // Give each worker a disjoint range of ATFP antenna slices.
+            RunWorkers(kWorkerZero, nullptr, pipeline.nant);
+            zero_destination = nullptr;
+        }
+        if (statistics.timing_diagnostics_enabled)
+            RecordTiming(&statistics.prepare_missing, begin);
+    }
+
     bool CountPublishedGroups(std::uint64_t first, std::uint64_t count,
                               std::string* error) {
         for (std::uint64_t offset = 0; offset < count; ++offset) {
@@ -637,7 +704,6 @@ struct VdifAtfpUnpackEngine::Impl {
         }
         if (!ReserveThrough(next_emit_ordinal, error)) return false;
         WaitRangeWritable(next_emit_ordinal, count);
-        PrepareMissing(next_emit_ordinal, count);
         if (direct_store) {
             const std::uint64_t sequence =
                 next_emit_ordinal / groups_per_compute_block;
@@ -647,6 +713,11 @@ struct VdifAtfpUnpackEngine::Impl {
             if (lease.block_sequence != sequence || !lease.data ||
                 lease.generation != physical_generations[lease.token])
                 return Fail("direct publication has no current lease", error);
+            if (parallel_missing_fill)
+                PrepareMissingParallel(lease.data, ValidGroups(sequence),
+                                       next_emit_ordinal, count);
+            else
+                PrepareMissing(next_emit_ordinal, count);
             if (!direct_store->Publish(lease, count * layout.group_bytes,
                                        error))
                 return false;
@@ -654,6 +725,7 @@ struct VdifAtfpUnpackEngine::Impl {
             ++statistics.direct_published_blocks;
             --statistics.direct_active_reservations;
         } else {
+            PrepareMissing(next_emit_ordinal, count);
             const std::uint64_t lease_id = next_lease_id++;
             {
                 std::lock_guard<std::mutex> lock(lease_mutex);
@@ -766,6 +838,16 @@ bool VdifAtfpUnpackEngine::ConfigureCopyMode(PayloadCopyMode mode, std::string* 
         return Fail("non-temporal payload copy requires x86-64 SSE2", error);
     impl_->copy_mode = mode;
     impl_->statistics.copy_mode = mode;
+    return true;
+}
+
+bool VdifAtfpUnpackEngine::ConfigureParallelMissingFill(bool enabled,
+                                                        std::string* error) {
+    if (impl_->prepared)
+        return Fail("missing-fill mode must be selected before Prepare", error);
+    if (enabled && !impl_->direct_store)
+        return Fail("parallel missing fill requires direct-compute-ring payload storage", error);
+    impl_->parallel_missing_fill = enabled;
     return true;
 }
 
@@ -902,6 +984,9 @@ bool VdifAtfpUnpackEngine::Prepare(const VdifUnpackConfig& config,
     next->geometry.payload_bytes = pipeline.packet_payload_bytes;
     next->direct_store = impl_->direct_store;
     next->copy_mode = impl_->copy_mode;
+    next->parallel_missing_fill = impl_->parallel_missing_fill;
+    if (next->parallel_missing_fill)
+        next->zero_groups.reserve(static_cast<std::size_t>(groups_per_block));
     next->statistics.copy_mode = impl_->copy_mode;
     if (next->direct_store) {
         if (pipeline.compute_ring_blocks <= config.window_blocks ||
