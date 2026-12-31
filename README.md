@@ -1,187 +1,225 @@
-# RDMA/PSRDADA Pipeline
+# SABRE: The Streaming Array Beamforming and Reception Engine
 
-该项目正在重构为独立的 PSRDADA ring-connected 实时天线阵列处理 pipeline。当前已实现
-统一 Observation/Resolved Plan、RoCE v2 ingest、Project VDIF TFP→ATFP 解包、GPU 上的
-ATFP→TFPA 转换，以及 Beamform、Power/Stokes、Time Integration 组成的双 ring
-`pipeline_worker`。功能、数值和 PSRDADA/CUDA 集成已经通过对应服务器验收；
-`rdma2dada` receive-only 和 `rdma2dada + vdif_unpack_worker` 已分别完成 30 Gbps、
-60 秒、1 warm-up + 3 measured 的正式重复门禁。469-Station 生产几何的 Full Power
-和 Full coherency/Stokes 也已分别完成相同重复协议；不据此外推多 GPU 扩展或额外
-20% 实测 headroom。
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="doc/images/sabre-beamforming.png">
+  <img src="doc/images/sabre-beamforming.gif" width="1440" alt="SABRE sends phased array signals through the RAW and Compute rings to a GPU. The GPU forms multiple beams and writes them to the Output ring. / 多组相控阵的信号经 RAW 和 Compute 环进入 GPU，合成的多波束数据写入 Output 环。">
+</picture>
 
-各应用、算法、配置、测试和后续工作的统一状态见
-[docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)。
+SABRE forms multiple beams in real time from the voltage streams of a radio telescope array.
+It uses an RDMA-capable network interface to receive Project VDIF packets over UDP, aligns samples
+from all antennas, and combines them on a GPU. The output can be complex beam voltages, power per
+polarization, or dual-polarization coherency products. Power and coherency products support optional
+time integration.
 
-## 当前数据契约
+SABRE 是面向射电望远镜阵列的实时多波束形成系统。它通过支持 RDMA 的网卡接收 UDP 承载的
+Project VDIF 数据包，对齐各天线的电压采样，再由 GPU 合成多个波束。系统可输出波束复电压、
+各极化的功率或双极化相干产品。功率和相干产品均可按需进行时间积分。
 
-- 用户只维护 Observation JSON；编译后的 `resolved_observation.json` 是各进程共同的
-  运行契约。编译器同时生成 RAW、UNPACKED、CONVERTED、BEAMFORMED 和最终产品 header
-  （没有处理模块时只生成前两级）。`NANT`/`NCHAN`/`NPOL`、`PKT_TSAMP`、`UTC_START`
-  和 ring/file 几何不写死。
-- raw ring 中的每条 record 是 `32-byte Project VDIF v1 header + TFP payload`。RoCE 接收缓冲区中额外的 Ethernet/IPv4/UDP 42 字节会在写 ring 前剔除。
-- PSRDADA 的 header block 描述一次 transfer；数据 block 不会重复前缀 ASCII header。
-- 一个解包/计算 block 包含所有 `A` 个阵元的数据。总 UDP record 数必须是 `A` 的
-  整数倍；`T=PKT_NSAMP×每阵元每block的UDP包数`。
-- `.dada` 文件大小由 `blocks_per_file` 配置，因此是 ring data block 大小的整数倍。
-- 当前 RDMA ingest 使用一个 QP/CQ/接收线程和 NSGE=2：42-byte Ethernet/IPv4/UDP header
-  写入固定 scratch，Project VDIF record 由 RNIC 直接写入 PSRDADA raw-ring slot。接收端
-  同时持有两块 raw block 处理 WR completion、保序发布和尾块 EOD，不再执行 packet→ring
-  payload memcpy。
+[Architecture / 系统架构](doc/PIPELINE_ARCHITECTURE.md) ·
+[Configuration / 观测配置](config/README.md) ·
+[Ring headers / 环形缓冲区头](doc/PIPELINE_ARCHITECTURE.md#header-propagation-across-a-d) ·
+[Project status / 项目状态](docs/PROJECT_STATUS.md)
 
-完整的目标架构和 header 传播规则见 [doc/PIPELINE_ARCHITECTURE.md](doc/PIPELINE_ARCHITECTURE.md)。
-算法模块的输入输出、`TFPA/TFPB/TFBS` 数据布局、独立积分模块和 worker 调用规则见
-[doc/ALGORITHM_MODULE_CONTRACTS.md](doc/ALGORITHM_MODULE_CONTRACTS.md)。
-后续工作见 [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)，验收规则见
-[docs/agents/testing.md](docs/agents/testing.md)。
+## Data flow / 数据流
 
-## 分层与目录
+Three PSRDADA ring buffers connect the receiver, CPU unpacker, GPU processor, and output consumer.
 
-```text
-include/rdma_dada/config/       便携 JSON 和运行参数契约
-include/rdma_dada/pipeline/     block、metadata、stage 和 DADA header 契约
-include/rdma_dada/io/rdma/      RoCE/libibverbs 适配器接口
-include/rdma_dada/io/psrdada/   PSRDADA ring/header 适配器接口
-src/config|pipeline|io/         与公共接口镜像的底层实现
-modules/                        独立算法，不持有 ring 和进程生命周期
-apps/rdma2dada/                 已实现的 NIC→raw ring 组合入口
-apps/vdif_unpack_worker/        已实现的 raw ring→ATFP compute ring 解包进程
-apps/pipeline_worker/           已实现的双 ring 模块链工作进程
-apps/dada2rdma|pipelinectl/     计划中的输出与编排入口
-tools/                          配置检查和 SSD 诊断工具
-scripts/                        最上层用户启动、构建和配置转换
-tests/                          macOS 单元测试与后续 Linux 集成测试
-```
+三个 PSRDADA 环形缓冲区串联接收、CPU 解包、GPU 处理和下游读取。
 
-依赖只能向底层流动：`scripts → apps`；`apps` 负责组合 `io + pipeline + modules`；`modules` 只依赖 `pipeline/config` 契约。算法模块通过 `AlgorithmModule` 交换 metadata 和 block view，不直接调用 PSRDADA 或 libibverbs。
+| Ring | Writer / 写入进程 | Data | 数据内容 |
+| --- | --- | --- | --- |
+| RAW | [`rdma2dada`](apps/rdma2dada/README.md) | Project VDIF records with a 32-byte header and a `TFP` payload | 每条记录含 32 字节的 Project VDIF 包头和 `TFP` 载荷 |
+| Compute | [`vdif_unpack_worker`](apps/vdif_unpack_worker/README.md) | Time-aligned complex voltages from all antennas, `ATFP/CI8` | 所有天线按时间对齐的复电压，布局为 `ATFP/CI8` |
+| Output | [`pipeline_worker`](apps/pipeline_worker/README.md) | Beam voltages (`TFPB/CF32`), power (`TFPB/F32`), or coherencies (`TFBS/F32`) | 波束复电压（`TFPB/CF32`）、功率（`TFPB/F32`）或相干产品（`TFBS/F32`） |
 
-## macOS 开发
+### Reception / 接收
 
-macOS 不编译 libibverbs/PSRDADA/CUDA 数据面，只构建可移植部分：
+A single receive thread manages one queue pair and one completion queue. Each receive request uses
+two scatter/gather entries (`NSGE=2`). The NIC sends the 42-byte Ethernet/IPv4/UDP header to scratch
+memory and writes the VDIF record directly into a RAW slot. The receiver keeps two RAW blocks open
+to publish records in order and signal end of data (EOD) after the final block.
+
+单个接收线程管理一个队列对和一个完成队列。每个接收请求指定两个缓冲区（`NSGE=2`）。
+网卡将 42 字节的 Ethernet/IPv4/UDP 头写入临时缓冲区，将 VDIF 记录直接写入 RAW 环的对应位置。
+接收进程同时管理两个 RAW 块，按序发布数据，并在末块后发送数据结束标记（EOD）。
+
+### Unpacking and beamforming / 解包与波束形成
+
+The unpacker uses the order of `station_ids` for the antenna axis. Each full Compute block covers the same
+time interval for every antenna. On the GPU, the worker transposes and scales `ATFP/CI8` samples into
+`TFPA/CF32` before applying the beamforming weights. In Stokes mode, it publishes the two
+auto-powers and the real and imaginary parts of the cross product `X × conj(Y)`.
+
+解包进程按 `station_ids` 的顺序排列天线轴，每个 Compute 满块覆盖所有天线的同一时间段。GPU 将 `ATFP/CI8`
+数据转置、缩放并转换为 `TFPA/CF32`，再应用波束形成权重。Stokes 模式按顺序输出 X、Y 两路自功率，
+以及互相关量 `X × conj(Y)` 的实部和虚部。
+
+| Axis / 轴 | A | T | F | P | B | S |
+| --- | --- | --- | --- | --- | --- | --- |
+| English | Antenna | Time | Frequency | Polarization | Beam | Coherency product |
+| 中文 | 天线 | 时间 | 频率 | 极化 | 波束 | 相干产品 |
+
+## Ring headers / 环形缓冲区头
+
+Each ring starts a transfer with one 4,096-byte ASCII header. The data blocks that follow contain
+only records or samples. The observation compiler derives the headers from the observation settings
+and the processing chain.
+
+每个环在一次传输开始时写入一个 4,096 字节的 ASCII 头，后续数据块只存放记录或采样。
+观测配置编译器根据观测参数和处理链生成各环的头文件。
+
+| Ring | Header / 头文件 | Contents | 内容 |
+| --- | --- | --- | --- |
+| RAW | `raw.header` | Observation start time, antenna count, and VDIF record layout | 观测起始时间、天线数和 VDIF 记录布局 |
+| Compute | `unpacked.header` | Reordered voltage layout and payload byte rate | 重排后的电压数据布局和载荷字节率 |
+| Output | `output.header` | Beam count, output product, and sampling interval | 波束数、输出产品和采样间隔 |
+
+Time integration changes the output sampling interval (`TSAMP`). For example, averaging every
+128 samples turns 13,312 samples at 1 µs into 104 samples at 128 µs. Both blocks span 13.312 ms.
+
+时间积分会改变输出采样间隔（`TSAMP`）。例如，每 128 点求一次均值后，输入满块的 13,312 个
+采样点变为 104 个输出点，采样间隔从 1 µs 变为 128 µs。两个块均覆盖 13.312 ms。
+
+## Linux build / Linux 构建
+
+The full pipeline requires a C++11 compiler, CMake 3.18 or later, `pkg-config`, the development
+files for libibverbs and PSRDADA, and CUDA Toolkit 12.0 or later. We recommend CMake 3.24 or later
+for CUDA builds. The default CUDA architecture is `86` (RTX 3090).
+
+完整流水线需要 C++11 编译器、CMake 3.18 及以上版本、`pkg-config`、libibverbs 和 PSRDADA 开发文件，
+以及 CUDA Toolkit 12.0 及以上版本。构建 CUDA 模块时建议使用 CMake 3.24 及以上版本。
+默认 CUDA 架构为 `86`（RTX 3090）。
+
+**Full pipeline / 完整流水线**
 
 ```bash
-bash scripts/build.sh
+BUILD_RDMA_PIPELINE=ON USE_CUDA=ON bash scripts/build.sh
 ctest --test-dir build --output-on-failure
 ```
 
-这个模式不需要 CUDA，也不要求在 macOS 安装 PSRDADA。
-
-## Linux 服务器构建
-
-服务器需要 libibverbs 开发文件与 PSRDADA。当前对照的 PSRDADA 源码版本是 `151198ea3ec4a3a237f51e6217a5a2d7ff39194e`。CUDA 不是 raw RDMA ingest 的必需依赖：
+**RDMA reception without CUDA / RDMA 接收，不启用 CUDA**
 
 ```bash
 BUILD_RDMA_PIPELINE=ON USE_CUDA=OFF bash scripts/build.sh
 ctest --test-dir build --output-on-failure
 ```
 
-启用 CUDA 的算法模块后，再使用 `USE_CUDA=ON`。
-
-在服务器上可以先关闭 RDMA/PSRDADA，只验证 CUDA 算法模块：
+**CUDA algorithms only / 仅构建 CUDA 算法模块**
 
 ```bash
 BUILD_RDMA_PIPELINE=OFF USE_CUDA=ON bash scripts/build.sh
 ctest --test-dir build -L cuda --output-on-failure
 ```
 
-RTX 3090 的默认 CUDA architecture 是 `86`，可通过
-`-DCMAKE_CUDA_ARCHITECTURES=86` 显式覆盖。CUDA 构建建议使用 CMake 3.24 或更新
-版本；项目最低版本仍为 3.18。
+**PSRDADA reference revision / PSRDADA 参考版本** `151198ea3ec4a3a237f51e6217a5a2d7ff39194e`
 
-Linux 上先编译 Observation 配置，再由 worker 消费同一份 Resolved Plan：
+## Observation configuration / 观测配置
+
+Start with [`config/observation.example.json`](config/observation.example.json). It defines reception
+and unpacking with an empty `processing.modules` list. Check the configuration before generating
+the shared plan and ring headers. Choose an output directory that does not yet exist.
+
+从 [`config/observation.example.json`](config/observation.example.json) 开始。示例中的
+`processing.modules` 为空，仅配置接收和解包。先检查配置，再生成各进程共用的观测计划和各环的头文件。
+请选择尚不存在的输出目录。
 
 ```bash
-./build/observation_config_compile config/observation.json run/observation
-./build/pipeline_worker run/observation/resolved_observation.json
+./build/observation_config_compile --config config/observation.example.json --preflight-only
+./build/observation_config_compile --config config/observation.example.json --output-dir observation-artifacts
 ```
 
-输入必须是 host compute ring 中的 `UNPACKED/ATFP/CI8` 数据；worker 在 GPU 内完成
-ATFP→TFPA 与 CI8→CF32，再执行 Beamform 以及可选 Power/Stokes/Integration。
-输出 ring block 大小由权重 NPY 的 B 维和算法链自动推导；准确尺寸关系见
-[apps/pipeline_worker/README.md](apps/pipeline_worker/README.md)。
+Use `ring_plan.json` to size the rings. All workers read the same `resolved_observation.json`.
+When disk recording is enabled, `blocks_per_file` sets the number of data blocks per `.dada` file.
 
-## JSON 配置
+按 `ring_plan.json` 创建各环。所有进程读取同一份 `resolved_observation.json`。
+启用落盘时，`blocks_per_file` 指定每个 `.dada` 文件包含的数据块数。
 
-示例文件是 [config/pipeline.example.json](config/pipeline.example.json)。开始前可检查派生的 record/block/ring/file 几何：
+### GPU processing / GPU 处理
+
+For beamforming, save a copy of the example as `config/observation.json` and specify the
+[processing modules and weights](apps/pipeline_worker/README.md). The beam dimension of the NPY
+weights and the selected modules determine the output block size. The compiler also generates
+`output.header` and two internal snapshots, `converted.header` and `beamformed.header`.
+
+如需形成波束，请将示例另存为 `config/observation.json`，并指定[处理模块和权重](apps/pipeline_worker/README.md)。
+NPY 权重的波束维度和所选模块共同决定输出块大小。编译器还会生成 `output.header`，
+并将两个中间阶段的元数据保存为 `converted.header` 和 `beamformed.header`。
 
 ```bash
+./build/observation_config_compile --config config/observation.json --output-dir beamforming-artifacts
+```
+
+Create the Compute and Output rings using `beamforming-artifacts/ring_plan.json` before starting the GPU worker.
+
+按 `beamforming-artifacts/ring_plan.json` 创建 Compute 和 Output 环后，再启动 GPU 处理进程。
+
+```bash
+./build/pipeline_worker beamforming-artifacts/resolved_observation.json
+```
+
+For a 30 Gb/s planning target, add `--budget-payload-gbps 30` to the compiler command.
+The `gpu_pipeline_budget` section of `validation_report.json` reserves 20% of the block interval
+and estimates stage throughput, host–device transfers, and GPU memory requirements.
+
+如需按 30 Gb/s 估算资源需求，可在编译命令中添加 `--budget-payload-gbps 30`。
+`validation_report.json` 中的 `gpu_pipeline_budget` 预留每个块间隔的 20%，
+并估算各阶段所需吞吐量、主机与 GPU 之间的传输量和显存用量。
+
+### Configuration tools / 配置工具
+
+Inspect the [Project VDIF v1 packet format](doc/PROJECT_VDIF_PROFILE_V1.md) and the block sizes
+in the legacy pipeline configuration. The conversion tool accepts a legacy `KEY=VALUE` file.
+
+检查 [Project VDIF v1 包格式](doc/PROJECT_VDIF_PROFILE_V1.md)及旧版流水线配置的块大小。
+转换工具可将旧版 `KEY=VALUE` 配置转为 JSON。
+
+```bash
+./build/packet_format_inspect config/packet_formats/frontend.example-v1.json
 ./build/pipeline_config_inspect config/pipeline.example.json
+python3 scripts/convert_config_to_json.py config/pipeline.example.conf pipeline.converted.json
 ```
 
-Observation JSON、Resolved Plan、ring plan 和 DADA header artifact 的生成方式：
+## Tests / 测试
 
-```bash
-./build/observation_config_compile \
-  config/observation.example.json run/observation
-```
+[`scripts/task8c_rate_point.py`](scripts/task8c_rate_point.py) runs four test topologies and records
+stage counters, process IDs, and cleanup results for each run.
 
-性能测试可额外传入 `--budget-payload-gbps 30`。编译器会在
-`validation_report.json.gpu_pipeline_budget` 中同时记录 Observation 速率和测试目标速率，
-并按 20% 初始安全余量计算 block deadline、每级最低吞吐、H2D+D2H 合计传输量以及显存
-计划；该预算是完整 GPU 链运行前的门禁，不等同于实测通过。
+[`scripts/task8c_rate_point.py`](scripts/task8c_rate_point.py) 支持四种测试拓扑，
+逐轮记录各阶段计数、进程标识和清理结果。
 
-`config/pipeline_worker.example.json` 仅用于模块级兼容测试，不再作为应用入口。
+| Mode / 模式 | Data path | 数据路径 |
+| --- | --- | --- |
+| `receive` | UDP senders → RAW | UDP 发送端 → RAW 环 |
+| `unpack` | UDP senders → RAW → Compute | UDP 发送端 → RAW 环 → Compute 环 |
+| `gpu` | Test writer → Compute → Output | 测试写入进程 → Compute 环 → Output 环 |
+| `full` | UDP senders → RAW → Compute → Output | UDP 发送端 → RAW 环 → Compute 环 → Output 环 |
 
-前端固定 32-byte Project VDIF v1 header 和 TFP payload 轴布局使用独立
-packet-format profile：
+Reception and unpacking passed separate tests at approximately 30 Gb/s. In end-to-end tests with
+469 simulated array elements, a receiver with four 32 GB memory modules sustained an aggregate UDP
+payload rate of 30.249 Gb/s without record loss. Both Power and Stokes passed three 60-second runs
+after one warm-up run per mode.
 
-```bash
-./build/packet_format_inspect \
-  config/packet_formats/frontend.example-v1.json
-```
+接收和解包分别通过了约 30 Gb/s 的测试。在 469 阵元模拟输入的全链路测试中，配备四条 32 GB 内存的
+接收服务器以 30.249 Gb/s 的 UDP 总载荷速率运行。Power 和 Stokes 两种模式各预热一次，
+再各完成三轮 60 秒的正式测试，六轮均无丢包。
 
-wire 字段表见 [doc/PROJECT_VDIF_PROFILE_V1.md](doc/PROJECT_VDIF_PROFILE_V1.md)，配置与轴
-表达式见 [config/packet_formats/README.md](config/packet_formats/README.md)。
+[Testing guide / 测试指南](docs/agents/testing.md) · [Results index / 结果索引](docs/results/README.md)
 
-将旧的 shell 配置转为 JSON：
+## Repository layout / 目录结构
 
-```bash
-python3 scripts/convert_config_to_json.py old.conf config/pipeline.json
-```
+| Path / 路径 | Purpose | 用途 |
+| --- | --- | --- |
+| [`apps/`](apps/README.md) | Receiver, unpacker, GPU worker, and simulated sender | 接收、解包、GPU 处理和模拟发送进程 |
+| [`config/`](config/README.md) | Observation examples and [packet profiles](config/packet_formats/README.md) | 观测配置示例与[包格式定义](config/packet_formats/README.md) |
+| `include/rdma_dada/`, `src/` | Interfaces and implementations for configuration, data blocks, headers, and I/O | 配置、数据块、头信息和 I/O 的接口与实现 |
+| [`modules/`](doc/ALGORITHM_MODULE_CONTRACTS.md) | Algorithms and their input and output layouts | 算法模块与输入输出布局 |
+| `tools/` | Configuration inspection and storage diagnostics | 配置检查和存储诊断 |
+| `scripts/` | Build, launch, and test scripts | 构建、启动和测试脚本 |
+| `tests/` | Unit and integration tests | 单元测试和集成测试 |
 
-## 运行 RDMA 接收测试
+Scripts launch applications, which manage the rings and run the selected modules.
+Modules exchange metadata and block views through `AlgorithmModule` and depend only on the pipeline
+and configuration interfaces. Applications access PSRDADA and libibverbs through the I/O layer.
 
-当前版本化测试入口是 `scripts/task8c_rate_point.py`。它按同一 resolved plan 显式组合
-`receive`、`unpack`、`gpu`、`full` 四种拓扑：GPU-only 只创建 compute/output ring，
-full 则在现有 sender→`rdma2dada`→unpack 链后复用同一个 `pipeline_worker`。控制器保存
-各阶段计数、进程身份与定向清理证据；算法模块组合仍由 `pipeline_worker` 负责，不写入
-控制器条件分支。
-`rdma2dada` 本身只保留 direct raw-ring 接收路径。
-
-## 当前限制
-
-- Linux RDMA 构建、CQ 错误路径、NIC flow steering 和有限 transfer 已有服务器验证；
-  receive-only 与 receive+unpack 已完成约 30 Gbps、60 秒、1 warm-up + 3 measured
-  正式验收。`NSGE=2` direct placement 在同档位精确闭合；staged-copy 对照出现约
-  0.54% receiver deficit，作为受控性能失败边界保留。
-- `beamform` 已有 NPY 权重加载、host FP32 reference 和异步 CUDA FP32/TF32
-  backend；`power`、`stokes`、`time_integrate` 已有 host FP32 reference 和异步
-  CUDA kernel。独立 CUDA correctness、GPU 数值组合链和 Resolved Plan 驱动的
-  PSRDADA/CUDA ring integration 已在目标服务器通过。生产几何 Full Power 和 Full
-  coherency/Stokes 均已完成约 30 Gbps、60 秒、1 warm-up + 3 measured 正式验收。
-- `host_to_device`、`device_to_host` 已实现为无 buffer 所有权的异步 CUDA 传输
-  模块，并已接入 worker。CUDA worker 在 transfer 生命周期内用 `dada_cuda_dbregister`
-  注册整个 compute ring，H2D 直接读取当前 ring block，不再执行 ring→pinned input copy；
-  输出侧仍使用每 slot 的 pinned staging，并由单 writer 按序写 output ring。
-- 观测流程固定为解析重排后执行 Beamform，再选择 Power 或 Stokes，最后按需执行
-  time integration。当前 worker 已实现 `beamform`、`beamform+power`、
-  `beamform+stokes`，以及后两条链的可选积分；整数复数转 CF32 已作为固定前缀接入
-  worker。VDIF 解包已改为 payload-only ATFP 输出并通过功能验收，通用模块 registry
-  仍待实现。
-- CUDA worker 保留 `SYNCHRONOUS_DIRECT/1` 对照路径，并已实现 1--4 个有界 slot 的
-  `STAGED_PIPELINE`：每个 slot 独占 output pinned staging、device buffers、non-blocking
-  stream 和完成事件，输入直接来自已注册的 compute ring；单 writer 按 block sequence
-  发布 output ring。模块/CUDA 门禁、1 Gbps 重复正确性和双 Station 小几何 30 Gbps、
-  60 秒完整链重复门禁均已通过；生产 Power `A=469,F=4,P=1,B=350` 与生产
-  coherency/Stokes `A=469,F=2,P=2,B=350` 也已分别通过同一重复协议。
-- GPU-only 的生产几何压力与 direct/1、staged/3 对照已有独立分支测试证据，查询入口见
-  [docs/results/README.md](docs/results/README.md)。测试证据不表示相应实验分支已合入
-  当前分支；不能用旧 `dada_junkdb` 路径或计划速率替代实际 writer 计数和速率。
-- Project VDIF v1 已固定 32-byte header、TFP/IQ payload 和 Station-ID 聚合契约；
-  unpack 采用 coordinator、固定 parser worker pool 和单 compute writer，并支持显式线程
-  affinity。receive-only 与 unpack 已使用固定 CPU/NUMA、source port、ring/window 和
-  1 秒 preparation 配置，分别通过 30 Gbps、60 秒、1 warm-up + 3 measured；35 Gbps
-  尚未通过。生产规模 1/2/4 parser 对照进一步证明 1 parser 不能维持该档速率，2/4
-  parsers 均通过，4 parsers 提供更高 P95 service headroom。生产规模 Station→A、Power
-  与 coherency/Stokes 完整链已经通过；长时间连续观测、低错误率和异常恢复仍需独立验收。
-- `DumpToDada()` 仍是旧实现，不应用作 pipeline sink；性能 drain 使用
-  `dada_dbnull -s -z`，只有需要物化检查数据时才使用 `dada_dbdisk`。
+脚本启动应用进程，应用负责管理各环并运行所选模块。算法模块通过 `AlgorithmModule` 交换元数据和数据块视图，
+只依赖流水线与配置接口。应用通过 I/O 层访问 PSRDADA 和 libibverbs。
