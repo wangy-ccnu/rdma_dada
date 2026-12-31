@@ -5,8 +5,8 @@ operations.
 
 ## Repository
 
-- GitHub repository: `hyysky/rdma_dada`
-- Remote: `git@github.com:hyysky/rdma_dada.git`
+- GitHub repository: `wangy-ccnu/rdma_dada`
+- Remote: `git@github.com:wangy-ccnu/rdma_dada.git`
 
 ## Conventions
 
