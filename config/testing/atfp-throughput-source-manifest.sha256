@@ -44,7 +44,9 @@ c78a54bf144033978f15698423b78b8599c7819d6b159190cc2e958998d8599b  ./doc/PROJECT_
 94290b680fe13bb6b92ff31780dae45d9b3607219b089b23e3a816191cd02037  ./doc/images/rdma-psrdada-code-framework.png
 822462a0d42f843b1a5badb5b240f30e8eba7891ad0ab876347e8d34545ad882  ./doc/images/sabre-beamforming.gif
 3b950976e2747776aeac8ec50b1dc522908fae54189d47c85af216d524e9a61d  ./doc/images/sabre-beamforming.png
+7e8a4cb3913dfafeecd91d424d14d131a4c128706f8ce00b8ed77ab0f155f04c  ./docs/BEAM_UDP_SEARCH_HEADERS.md
 25b30576ec008c0831b1d26d2c23ff48ae17ad2ee7ccaffdc63c246dfac328e1  ./docs/PROJECT_STATUS.md
+83783052e7d932854c9de3469d32e1fe8db1a1ecf2f9fb56c83cb6e9559ba631  ./docs/PSRDADA_HEADERS.md
 bb3834ab5857bd5602edf91e7c8e08d4c5d27d53a433e02867e9e913b919c05d  ./docs/VDIF_UNPACK_STATUS.md
 460f1e5b2c6ba1cbbc64cae1a3873f6d950967efd88776cd65e1b2449ac88cca  ./docs/agents/domain.md
 c27858694ea4e30ee59a0852a46ba1eb98d0836cd2e8281fa7853e44c0e0831c  ./docs/agents/issue-tracker.md
